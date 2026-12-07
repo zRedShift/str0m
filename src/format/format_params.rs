@@ -139,6 +139,7 @@ impl FormatParams {
         mut lines: impl Iterator<Item = &'a [FormatParam]>,
     ) -> Option<Self> {
         let mut params = Self::default();
+        let (mut profile_id, mut tier_flag, mut level_id) = (None, None, None);
         if codec.is_tele() {
             let max = match lines.next() {
                 None => Self::DEFAULT_TELEPHONE_EVENT_MAX,
@@ -152,6 +153,40 @@ impl FormatParams {
         } else {
             for line in lines {
                 for param in line {
+                    if codec == Codec::H265 {
+                        use FormatParam::*;
+                        match *param {
+                            H265ProfileTierLevel(ptl) => {
+                                if profile_id.replace(ptl.profile_id()).is_some()
+                                    || tier_flag.replace(ptl.tier_flag()).is_some()
+                                    || level_id.replace(ptl.level_id()).is_some()
+                                {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            ProfileId(v) => {
+                                if profile_id.replace(u8::try_from(v).ok()?).is_some() {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            H26xTierFlag(v) => {
+                                if tier_flag.replace(v).is_some() {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            H26xLevelId(v) => {
+                                if level_id.replace(v).is_some() {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            InvalidH26xPtl | H266ProfileTierLevel(_) => return None,
+                            _ => {}
+                        }
+                    }
                     // Decline AMR-WB payload types that need features str0m lacks.
                     if codec == Codec::AmrWb && *param == FormatParam::AmrWbUnsupported {
                         return None;
@@ -161,6 +196,12 @@ impl FormatParams {
                     }
                 }
             }
+        }
+        if codec == Codec::H265 {
+            params.h265_profile_tier_level =
+                Some(crate::packet::H265ProfileTierLevel::from_optional(
+                    profile_id, tier_flag, level_id,
+                )?);
         }
         Some(params)
     }
@@ -222,7 +263,7 @@ impl FormatParams {
             AmrWbUnsupported => {}
             Apt(_) => {}
             Red(_) => {}
-            Unknown => {}
+            H26xTierFlag(_) | H26xLevelId(_) | InvalidH26xPtl | Unknown => {}
         }
     }
 

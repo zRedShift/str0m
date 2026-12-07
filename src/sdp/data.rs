@@ -1049,8 +1049,15 @@ pub enum FormatParam {
     /// * 64 00 1f - 6400=high (H)                  1f=level 3.1
     ProfileLevelId(u32),
 
-    /// VP9 profile id
+    /// Profile id shared by VP9 and H.26x.
     ProfileId(u32),
+
+    /// Uncombined H.265/H.266 tier or level, interpreted with the rtpmap.
+    H26xTierFlag(u8),
+    H26xLevelId(u8),
+
+    /// A malformed H.26x PTL component. It must not be interpreted as omitted.
+    InvalidH26xPtl,
 
     /// AV1 profile
     Profile(u8),
@@ -1109,6 +1116,13 @@ fn parse_amr_wb_mode_set(value: &str) -> Option<u16> {
     })
 }
 
+fn parse_ptl_number(value: &str) -> Option<u32> {
+    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(value)?
+        .parse()
+        .ok()
+}
+
 impl FormatParam {
     pub(crate) fn parse_telephone_events(value: &str) -> Self {
         value
@@ -1133,7 +1147,19 @@ impl FormatParam {
                 .or_else(|_| v.parse())
                 .map(ProfileLevelId)
                 .ok(),
-            "profile-id" => v.parse().map(ProfileId).ok(),
+            "profile-id" => Some(parse_ptl_number(v).map(ProfileId).unwrap_or(InvalidH26xPtl)),
+            "tier-flag" => Some(
+                parse_ptl_number(v)
+                    .and_then(|v| u8::try_from(v).ok())
+                    .map(H26xTierFlag)
+                    .unwrap_or(InvalidH26xPtl),
+            ),
+            "level-id" => Some(
+                parse_ptl_number(v)
+                    .and_then(|v| u8::try_from(v).ok())
+                    .map(H26xLevelId)
+                    .unwrap_or(InvalidH26xPtl),
+            ),
             "profile" => v.parse().map(Profile).ok(),
             "level-idx" => v.parse().map(LevelIdx).ok(),
             "tier" => v.parse().map(Tier).ok(),
@@ -1172,33 +1198,51 @@ impl FormatParam {
         let is_ptl = pairs
             .iter()
             .any(|(k, _)| k == "tier-flag" || k == "level-id");
+        let has_ptl_key = is_ptl || pairs.iter().any(|(k, _)| k == "profile-id");
 
-        if is_ptl {
-            // Build composite ProfileTierLevel: H.265 first, else H.266.
-            let map: HashMap<String, String> = pairs.into_iter().collect();
-
-            let mut result = vec![];
-            if let Some(ptl) = H265ProfileTierLevel::from_fmtp(&map) {
-                result.push(FormatParam::H265ProfileTierLevel(ptl));
-            } else if let Some(ptl) = H266ProfileTierLevel::from_fmtp(&map) {
-                result.push(FormatParam::H266ProfileTierLevel(ptl));
+        // Preserve the old complete-group representation. Incomplete or invalid
+        // groups (including duplicates) keep their individual components so the
+        // codec-aware consumer can distinguish missing values from invalid ones.
+        let composite = if is_ptl {
+            let count = pairs
+                .iter()
+                .filter(|(k, _)| matches!(k.as_str(), "profile-id" | "tier-flag" | "level-id"))
+                .count();
+            let map: HashMap<String, String> = pairs.iter().cloned().collect();
+            if count == 3
+                && map.contains_key("profile-id")
+                && map.contains_key("tier-flag")
+                && map.contains_key("level-id")
+            {
+                H265ProfileTierLevel::from_fmtp(&map)
+                    .map(FormatParam::H265ProfileTierLevel)
+                    .or_else(|| {
+                        H266ProfileTierLevel::from_fmtp(&map).map(FormatParam::H266ProfileTierLevel)
+                    })
+            } else {
+                None
             }
-
-            // Include non-PTL parameters.
-            for (k, v) in map.iter() {
-                if k != "profile-id" && k != "tier-flag" && k != "level-id" {
-                    result.push(FormatParam::parse(k, v));
-                }
-            }
-
-            result
         } else {
-            // Standard parsing for non-PTL codecs.
-            pairs
-                .into_iter()
-                .map(|(k, v)| FormatParam::parse(&k, &v))
-                .collect()
+            None
+        };
+
+        let mut result = Vec::new();
+        if let Some(param) = composite {
+            result.push(param);
         }
+        for (k, v) in pairs {
+            if composite.is_some() && matches!(k.as_str(), "profile-id" | "tier-flag" | "level-id")
+            {
+                continue;
+            }
+            let param = FormatParam::parse(&k, &v);
+            // Unknown params serialize to nothing. Do not emit an empty
+            // element between explicit PTL components when forwarding SDP.
+            if !has_ptl_key || param != FormatParam::Unknown {
+                result.push(param);
+            }
+        }
+        result
     }
 }
 
@@ -1217,6 +1261,10 @@ impl fmt::Display for FormatParam {
             PacketizationMode(v) => write!(f, "packetization-mode={}", *v),
             ProfileLevelId(v) => write!(f, "profile-level-id={:06x}", *v),
             ProfileId(v) => write!(f, "profile-id={}", *v),
+            H26xTierFlag(v) => write!(f, "tier-flag={v}"),
+            H26xLevelId(v) => write!(f, "level-id={v}"),
+            // Keep malformed fields malformed when a proxy serializes the SDP.
+            InvalidH26xPtl => write!(f, "level-id=invalid"),
             Profile(v) => write!(f, "profile={}", v),
             LevelIdx(v) => write!(f, "level-idx={}", *v),
             Tier(v) => write!(f, "tier={}", v),
@@ -2709,6 +2757,115 @@ f78dde68-7055-4e20-bb37-433803dd1ed1\r\n\
             assert_eq!(h265_payload.resend, Some(97.into()));
         }
 
+        fn h265_offer(fmtp: &str) -> Sdp {
+            Sdp::parse(&format!(
+                "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=video 9 UDP/TLS/RTP/SAVPF \
+                 96 97 98 99\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\na=rtpmap:96 \
+                 H265/90000\r\n{fmtp}a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=rtpmap:98 H264/90000\r\na=fmtp:98 \
+                 profile-level-id=42e01f;packetization-mode=1\r\na=rtpmap:99 VP9/90000\r\na=fmtp:99 \
+                 profile-id=0\r\na=setup:actpass\r\na=ice-ufrag:test\r\na=ice-pwd:testpassword\r\n"
+            ))
+            .expect("SDP parses")
+        }
+
+        #[test]
+        fn h265_missing_ptl_defaults_in_codec_context() {
+            for (fmtp, profile, tier, level) in [
+                ("", 1, 0, 93),
+                ("a=fmtp:96 level-id=93;tx-mode=SRST\r\n", 1, 0, 93),
+                ("a=fmtp:96 tx-mode=SRST;level-id=150\r\n", 1, 0, 150),
+                ("a=fmtp:96 profile-id=2\r\n", 2, 0, 93),
+                ("a=fmtp:96 tier-flag=1;level-id=150\r\n", 1, 1, 150),
+                (
+                    "a=fmtp:96 profile-id=1;tier-flag=0;level-id=150\r\n",
+                    1,
+                    0,
+                    150,
+                ),
+                (
+                    "a=fmtp:96 profile-id=2\r\na=fmtp:96 level-id=150\r\n",
+                    2,
+                    0,
+                    150,
+                ),
+                ("a=fmtp:96 LEVEL-ID=150;TIER-FLAG=0\r\n", 1, 0, 150),
+            ] {
+                let sdp = h265_offer(fmtp);
+                for sdp in [
+                    Sdp::parse(&sdp.to_string()).expect("forwarded SDP parses"),
+                    sdp,
+                ] {
+                    let params = sdp.media_lines[0].rtp_params();
+                    let h265 = params
+                        .iter()
+                        .find(|p| p.spec.codec == Codec::H265)
+                        .unwrap_or_else(|| panic!("H.265 missing for {fmtp:?}"));
+                    assert_eq!(
+                        h265.spec.format.h265_profile_tier_level,
+                        H265ProfileTierLevel::new(profile, tier, level),
+                        "{fmtp:?}"
+                    );
+                    assert_eq!(h265.resend, Some(97.into()));
+                    assert!(h265.spec.format.profile_id.is_none());
+                    let h264 = params.iter().find(|p| p.spec.codec == Codec::H264).unwrap();
+                    assert_eq!(h264.spec.format.profile_level_id, Some(0x42e01f));
+                    let vp9 = params.iter().find(|p| p.spec.codec == Codec::Vp9).unwrap();
+                    assert_eq!(vp9.spec.format.profile_id, Some(0));
+                    assert!(vp9.spec.format.h265_profile_tier_level.is_none());
+                }
+            }
+        }
+
+        #[test]
+        fn h265_malformed_ptl_is_not_an_omitted_default() {
+            for fmtp in [
+                "a=fmtp:96 level-id=garbage\r\n",
+                "a=fmtp:96 profile-id=garbage\r\n",
+                "a=fmtp:96 tier-flag=2\r\n",
+                "a=fmtp:96 level-id=999\r\n",
+                "a=fmtp:96 profile-id=0\r\n",
+                "a=fmtp:96 level-id=\r\n",
+                "a=fmtp:96 level-id\r\n",
+                "a=fmtp:96 level-id=+150\r\n",
+                "a=fmtp:96 profile-id=1;tier-flag=0;level-id=51\r\n",
+                "a=fmtp:96 level-id=93;level-id=150\r\n",
+                "a=fmtp:96 profile-id=1\r\na=fmtp:96 profile-id=2\r\n",
+            ] {
+                let sdp = h265_offer(fmtp);
+                for sdp in [
+                    Sdp::parse(&sdp.to_string()).expect("forwarded SDP parses"),
+                    sdp,
+                ] {
+                    let params = sdp.media_lines[0].rtp_params();
+                    assert!(
+                        !params.iter().any(|p| p.spec.codec == Codec::H265),
+                        "{fmtp:?}"
+                    );
+                    assert!(params.iter().any(|p| p.spec.codec == Codec::H264));
+                    assert!(params.iter().any(|p| p.spec.codec == Codec::Vp9));
+                }
+            }
+        }
+
+        #[test]
+        fn h265_level_only_offer_narrows_main_150_to_93() {
+            let sdp = h265_offer("a=fmtp:96 level-id=93;tx-mode=SRST\r\n");
+            let remote = sdp.media_lines[0].rtp_params();
+            let mut config = crate::format::CodecConfig::empty();
+            config.add_h265(102.into(), Some(103.into()), 1, 0, 150);
+            config.update_params(&remote, Direction::RecvOnly);
+            let actual = config
+                .params()
+                .iter()
+                .find(|p| p.spec.codec == Codec::H265)
+                .unwrap();
+            assert_eq!(actual.pt, 96.into());
+            assert_eq!(
+                actual.spec.format.h265_profile_tier_level,
+                H265ProfileTierLevel::new(1, 0, 93)
+            );
+        }
+
         #[test]
         fn red_fmtp_is_interpreted_with_red_rtpmap() {
             // Single-level same-codec RED renders as "<primary>/<primary>".
@@ -3411,7 +3568,7 @@ f78dde68-7055-4e20-bb37-433803dd1ed1\r\n\
         }
 
         /// Test H.265 with Chrome-style profile-only in complete SDP.
-        /// Verifies that browser compatibility mode works in real SDP.
+        /// Missing tier/level have RFC 7798 defaults in real SDP.
         #[test]
         fn h265_chrome_profile_only_sdp() {
             let input = "v=0\r\n\
@@ -3438,11 +3595,11 @@ f78dde68-7055-4e20-bb37-433803dd1ed1\r\n\
                 .find(|p| p.spec.codec == Codec::H265)
                 .expect("should have H.265");
 
-            // Should NOT have full PTL
-            assert!(h265.spec.format.h265_profile_tier_level.is_none());
-
-            // Should have profile_id field instead
-            assert_eq!(h265.spec.format.profile_id, Some(1));
+            assert_eq!(
+                h265.spec.format.h265_profile_tier_level,
+                H265ProfileTierLevel::new(1, 0, 93)
+            );
+            assert_eq!(h265.spec.format.profile_id, None);
         }
 
         /// Test H.265 different level values in valid range.

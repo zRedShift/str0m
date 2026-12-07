@@ -38,16 +38,34 @@ impl H265ProfileTierLevel {
         })
     }
 
-    /// Parse H265ProfileTierLevel from SDP fmtp parameters.
-    ///
-    /// Expects keys: "profile-id", "tier-flag", "level-id"
-    /// Returns None if any required parameter is missing or invalid.
-    pub(crate) fn from_fmtp(params: &HashMap<String, String>) -> Option<Self> {
-        let profile_id: u8 = params.get("profile-id")?.parse().ok()?;
-        let tier_flag: u8 = params.get("tier-flag")?.parse().ok()?;
-        let level_id: u8 = params.get("level-id")?.parse().ok()?;
+    /// Infer RFC 7798 §7.1 defaults for omitted parameters, not invalid ones.
+    pub(crate) fn from_optional(
+        profile_id: Option<u8>,
+        tier_flag: Option<u8>,
+        level_id: Option<u8>,
+    ) -> Option<Self> {
+        Self::new(
+            profile_id.unwrap_or(Self::FALLBACK.profile_id()),
+            tier_flag.unwrap_or(Self::FALLBACK.tier_flag()),
+            level_id.unwrap_or(Self::FALLBACK.level_id()),
+        )
+    }
 
-        Self::new(profile_id, tier_flag, level_id)
+    /// Parse a complete, codec-context-free SDP parameter group.
+    /// H.265 and H.266 share these keys; infer omissions only once the codec is known.
+    pub(crate) fn from_fmtp(params: &HashMap<String, String>) -> Option<Self> {
+        let parse = |key| {
+            let value = params.get(key)?;
+            (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                .then_some(value)?
+                .parse::<u8>()
+                .ok()
+        };
+        Self::new(
+            parse("profile-id")?,
+            parse("tier-flag")?,
+            parse("level-id")?,
+        )
     }
 
     /// Returns the H.265 profile (Main, Main10, etc.).

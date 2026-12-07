@@ -656,9 +656,25 @@ where
     });
 
     let fmtp_unknown = attribute_line("fmtp", (pt(), optional(token(' ')), optional(any_value())))
-        .map(|(pt, _, _)| MediaAttribute::Fmtp {
-            pt,
-            values: vec![FormatParam::Unknown],
+        .map(|(pt, _, value)| {
+            // A syntactically malformed PTL value (e.g. level-id=) must not
+            // disappear and become an inferred default at codec admission.
+            let malformed_ptl = value.is_some_and(|value| {
+                value.split(';').any(|part| {
+                    let key = part.split('=').next().unwrap_or_default().trim();
+                    ["profile-id", "tier-flag", "level-id"]
+                        .iter()
+                        .any(|field| key.eq_ignore_ascii_case(field))
+                })
+            });
+            MediaAttribute::Fmtp {
+                pt,
+                values: vec![if malformed_ptl {
+                    FormatParam::InvalidH26xPtl
+                } else {
+                    FormatParam::Unknown
+                }],
+            }
         });
 
     let fmtp = choice((
