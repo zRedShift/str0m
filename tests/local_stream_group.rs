@@ -161,3 +161,66 @@ fn rejected_first_mid_cannot_anchor_group() {
         Some("0")
     );
 }
+
+#[test]
+fn single_receiving_av_group_requires_no_extensions_and_ignores_only_inactive_media() {
+    let mut offering = Rtc::builder().clear_extension_map().build(Instant::now());
+    let mut change = offering.sdp_api();
+    let audio = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let video = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+    change.add_media(MediaKind::Audio, Direction::Inactive, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    assert!(!offer.to_sdp_string().contains("a=extmap:"));
+    let group = offer.single_receiving_av_mids().unwrap();
+    assert_eq!(group, [audio, video]);
+
+    let mut answerer = Rtc::new(Instant::now());
+    let answer = answerer
+        .sdp_api()
+        .accept_offer_with_local_stream_group(offer, &group)
+        .unwrap();
+    let a = answerer.media(audio).unwrap();
+    let v = answerer.media(video).unwrap();
+    assert_eq!(a.stream_id(), v.stream_id());
+    assert_ne!(a.track_id(), v.track_id());
+    assert!(!answer.to_sdp_string().contains("/playout-delay"));
+    offering.sdp_api().accept_answer(pending, answer).unwrap();
+}
+
+#[test]
+fn single_receiving_av_group_rejects_missing_or_ambiguous_media() {
+    for (audio_count, video_count) in [(0, 1), (1, 0), (2, 1), (1, 2)] {
+        let mut offering = Rtc::new(Instant::now());
+        let mut change = offering.sdp_api();
+        for _ in 0..audio_count {
+            change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        }
+        for _ in 0..video_count {
+            change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        }
+        let (offer, _) = change.apply().unwrap();
+        assert!(offer.single_receiving_av_mids().is_none());
+    }
+}
+
+#[test]
+fn single_receiving_av_group_rejects_inconsistent_offer_without_panicking() {
+    let mut offering = Rtc::new(Instant::now());
+    let mut change = offering.sdp_api();
+    change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+    change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let (offer, _) = change.apply().unwrap();
+    // Programmatic offer owners can clone the underlying SDP and change it.
+    // Validate these identities before accessing a media MID.
+    let mut missing = (*offer).clone();
+    missing.media_lines[0].attrs.clear();
+    let mut duplicate = (*offer).clone();
+    duplicate.media_lines[1] = duplicate.media_lines[0].clone();
+    let mut wrong_order = (*offer).clone();
+    wrong_order.media_lines.swap(0, 1);
+    for invalid in [missing, duplicate, wrong_order] {
+        let candidate: str0m::change::SdpOffer = invalid.into();
+        assert!(candidate.single_receiving_av_mids().is_none());
+    }
+}

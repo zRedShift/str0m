@@ -35,6 +35,35 @@ impl SdpOffer {
         self.0.to_string()
     }
 
+    /// Locate the sole active receive-capable audio and video RTP MIDs, in
+    /// audio/video order. A missing or ambiguous media kind is not a group.
+    /// This is independent of any RTP header extension or codec choice.
+    ///
+    /// The answerer must still know that its selected outbound media share a
+    /// source clock, and use the accepted media when generating an answer.
+    pub fn single_receiving_av_mids(&self) -> Option<[Mid; 2]> {
+        // Parsing alone does not check MID presence/uniqueness. Do not
+        // call MediaLine::mid() before validating an untrusted offer.
+        self.0.assert_consistency().ok()?;
+        let mut audio = None;
+        let mut video = None;
+        for media in &self.0.media_lines {
+            if media.disabled || !media.direction().is_receiving() {
+                continue;
+            }
+            let slot = match media.typ {
+                MediaType::Audio => &mut audio,
+                MediaType::Video => &mut video,
+                _ => continue,
+            };
+            if media.proto != Proto::Srtp || slot.replace(media.mid()).is_some() {
+                return None;
+            }
+        }
+        let (audio, video) = (audio?, video?);
+        (audio != video).then_some([audio, video])
+    }
+
     /// Narrow one active RTP media section to the specified offered payload types.
     ///
     /// Retains their original order and removes the corresponding excluded
