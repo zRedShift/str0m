@@ -1672,16 +1672,17 @@ impl Depacketizer for H265Depacketizer {
 
         let header = H265NALUHeader::new(payload[0], payload[1]);
 
-        // For FU packets, check E (end) flag
+        // RFC 7798 §4.1: the RTP marker ends the access unit, not an
+        // individual NAL unit. A fragmented NAL may end before other NALs
+        // in the same picture. Do not emit that partial picture as a frame.
         if header.is_fragmentation_unit() {
             if payload.len() < H265NALU_HEADER_SIZE + 1 {
                 return false;
             }
             let fu_header = H265FragmentationUnitHeader(payload[2]);
-            return fu_header.e();
+            return marker && fu_header.e();
         }
 
-        // For all other packet types, rely on RTP marker bit
         marker
     }
 }
@@ -3928,7 +3929,7 @@ mod test {
         }
 
         /// Test partition tail detection for RTP packet reassembly.
-        /// Verifies FU end packets and single NAL with marker are identified as partition tails.
+        /// Verifies access-unit markers terminate complete NALs, not individual FUs.
         #[test]
         fn test_h265_is_partition_tail() -> Result<()> {
             let depacketizer = H265Depacketizer::default();
@@ -3979,15 +3980,21 @@ mod test {
                 "FU middle packet should not be partition tail"
             );
 
-            // FU end packet (E=1) should be partition tail
+            // FU end (E=1) terminates a NAL, not necessarily the access unit.
             let fu_end = vec![
                 0x62, 0x01, // FU indicator (type 49)
                 0x53, // FU header: S=0, E=1, type=19
             ];
             assert!(
-                depacketizer.is_partition_tail(false, &fu_end),
-                "FU end packet should be partition tail"
+                !depacketizer.is_partition_tail(false, &fu_end),
+                "FU end without marker is not an access-unit tail"
             );
+            assert!(
+                depacketizer.is_partition_tail(true, &fu_end),
+                "FU end with marker is an access-unit tail"
+            );
+            assert!(!depacketizer.is_partition_tail(true, &fu_start));
+            assert!(!depacketizer.is_partition_tail(true, &fu_middle));
 
             // Aggregation packet with marker should be partition tail
             let ap_packet = vec![

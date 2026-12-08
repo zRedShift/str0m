@@ -1314,6 +1314,169 @@ mod test {
         }
     }
 
+    /// A fragmented HEVC NAL ending before the picture's RTP marker is not a
+    /// complete access unit. Exercise the sender's actual packetizer and the
+    /// receiver's MediaData buffer, including the repacketizing SFU case.
+    fn h265_relay_access_units(units: &[Vec<u8>]) {
+        use crate::packet::{
+            H265Packetizer,
+            Packetizer,
+        };
+        let mut tx = H265Packetizer::default();
+        let mut relay = H265Packetizer::default();
+        let mut rx = DepacketizingBuffer::new(CodecDepacketizer::H265(Default::default()), 30);
+        let now = Instant::now();
+        let mut seq = 1;
+        for (index, unit) in units.iter().enumerate() {
+            let time = 90_000 + index as u64 * 9_000;
+            let packets = tx.packetize(1200, unit).unwrap();
+            assert!(packets.len() > 3, "requires multiple fragmented NALs");
+            let mut input_markers = 0;
+            let mut frames = Vec::new();
+            for (i, payload) in packets.iter().enumerate() {
+                let marker = tx.is_marker(payload, None, i + 1 == packets.len());
+                input_markers += usize::from(marker);
+                let mut meta = test_meta(now, seq, time, 0);
+                seq += 1;
+                meta.header.marker = marker;
+                rx.push(meta, payload.clone());
+                while let Some(frame) = rx.pop(now, None) {
+                    frames.push(frame.unwrap());
+                }
+            }
+            assert_eq!(input_markers, 1);
+            let mut output_markers = 0;
+            for frame in &frames {
+                assert!(frame.contiguous);
+                assert_eq!(frame.time, MediaTime::from_90khz(time));
+                let packets = relay.packetize(1200, &frame.data).unwrap();
+                output_markers += packets
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, payload)| relay.is_marker(payload, None, i + 1 == packets.len()))
+                    .count();
+            }
+            eprintln!(
+                "AU {index}: ingress {input_markers} marker, {} MediaData, egress {output_markers} markers",
+                frames.len()
+            );
+            assert_eq!(frames.len(), 1, "one MediaData per HEVC access unit");
+            assert_eq!(frames[0].meta.len(), packets.len(), "preserve every packet of the access unit");
+            assert_eq!(&frames[0].data, unit, "preserve all access-unit NAL bytes");
+            assert_eq!(output_markers, 1, "one egress RTP marker per access unit");
+        }
+    }
+
+    fn h265_test_au(nalus: &[(u8, usize)]) -> Vec<u8> {
+        let mut result = Vec::new();
+        for (nal_type, size) in nalus {
+            result.extend_from_slice(&[0, 0, 0, 1, nal_type << 1, 1]);
+            result.resize(result.len() + size.saturating_sub(2), 0x55);
+        }
+        result
+    }
+
+    #[test]
+    fn h265_multi_fragmented_nal_access_unit_relay() {
+        let idr = h265_test_au(&[(32, 24), (33, 64), (34, 12), (39, 20), (19, 3500), (19, 2700), (19, 1900)]);
+        let delta = h265_test_au(&[(39, 12), (1, 2600), (1, 2400), (1, 800)]);
+        h265_relay_access_units(&[idr, delta]);
+    }
+
+    #[test]
+    fn h265_multi_fragmented_nal_loss_is_not_a_contiguous_frame() {
+        use crate::packet::{H265Packetizer, Packetizer};
+
+        let idr = h265_test_au(&[(32, 24), (33, 64), (34, 12), (19, 3500), (19, 2700)]);
+        let delta = h265_test_au(&[(39, 12), (1, 2600), (1, 2400), (1, 800)]);
+        let mut tx = H265Packetizer::default();
+        let mut rx = DepacketizingBuffer::new(CodecDepacketizer::H265(Default::default()), 0);
+        let now = Instant::now();
+        let mut seq = 1;
+        for (index, (unit, lost)) in [
+            (&idr, None),
+            // Lose a middle packet of the second fragmented VCL NAL after
+            // the first NAL was received completely. No partial AU is safe.
+            (&delta, Some(5)),
+            (&idr, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let time = 90_000 + index as u64 * 9_000;
+            let packets = tx.packetize(1200, unit).unwrap();
+            if let Some(i) = lost {
+                assert!(i < packets.len());
+                assert_eq!((packets[i][0] >> 1) & 63, 49);
+                assert_eq!(packets[i][2] & 0xc0, 0, "drop a middle FU");
+            }
+            let mut frames = Vec::new();
+            for (i, payload) in packets.iter().enumerate() {
+                let marker = tx.is_marker(payload, None, i + 1 == packets.len());
+                let mut meta = test_meta(now, seq, time, 0);
+                seq += 1;
+                if lost == Some(i) {
+                    continue;
+                }
+                meta.header.marker = marker;
+                rx.push(meta, payload.clone());
+                while let Some(frame) = rx.pop(now, None) {
+                    frames.push(frame.unwrap());
+                }
+            }
+            if lost.is_some() {
+                assert!(frames.iter().all(|frame| !frame.contiguous));
+            } else {
+                assert_eq!(frames.len(), 1);
+                assert!(frames[0].contiguous);
+                assert_eq!(frames[0].meta.len(), packets.len());
+            }
+        }
+    }
+
+    #[test]
+    fn h265_multi_fragmented_marker_loss_preserves_gap() {
+        use crate::packet::{H265Packetizer, Packetizer};
+
+        let idr = h265_test_au(&[(32, 24), (33, 64), (34, 12), (19, 3500), (19, 2700)]);
+        let delta = h265_test_au(&[(39, 12), (1, 2600), (1, 2400), (1, 1800)]);
+        let mut tx = H265Packetizer::default();
+        let mut rx = DepacketizingBuffer::new(CodecDepacketizer::H265(Default::default()), 0);
+        let now = Instant::now();
+        let mut seq = 1;
+        for (index, unit) in [&idr, &delta, &idr, &idr].into_iter().enumerate() {
+            let time = 90_000 + index as u64 * 9_000;
+            let packets = tx.packetize(1200, unit).unwrap();
+            let mut frames = Vec::new();
+            for (i, payload) in packets.iter().enumerate() {
+                let marker = tx.is_marker(payload, None, i + 1 == packets.len());
+                let mut meta = test_meta(now, seq, time, 0);
+                seq += 1;
+                if index == 1 && marker {
+                    // The last FU/marker is lost, including its sequence number.
+                    assert_eq!((payload[0] >> 1) & 63, 49);
+                    assert_eq!(payload[2] & 0xc0, 0x40);
+                    continue;
+                }
+                meta.header.marker = marker;
+                rx.push(meta, payload.clone());
+                while let Some(frame) = rx.pop(now, None) {
+                    frames.push(frame.unwrap());
+                }
+            }
+            if index == 1 {
+                assert!(frames.is_empty(), "no marker means no partial frame");
+            } else {
+                assert_eq!(frames.len(), 1);
+                assert_eq!(frames[0].time, MediaTime::from_90khz(time));
+                assert_eq!(&frames[0].data, unit);
+                // A complete following AU can be emitted, but the sequence
+                // gap must be visible so the caller can recover at an IDR.
+                assert_eq!(frames[0].contiguous, index != 2);
+            }
+        }
+    }
+
     /// Repeated output/deadline polls share a scan; consuming frames retains the suffix.
     #[test]
     fn segment_cache_reuses_scans_until_packet_insertion() {
