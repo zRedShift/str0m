@@ -83,7 +83,28 @@ impl<'a> SdpApi<'a> {
     /// // send json_answer to remote peer.
     /// let json_answer = serde_json::to_vec(&answer).unwrap();
     /// ```
-    pub fn accept_offer(mut self, offer: SdpOffer) -> Result<SdpAnswer, RtcError> {
+    pub fn accept_offer(self, offer: SdpOffer) -> Result<SdpAnswer, RtcError> {
+        self.accept_offer_with_local_stream_group(offer, &[])
+    }
+
+    /// Accept an offer and associate the selected local sending media with one MediaStream.
+    ///
+    /// This is useful when an answerer sends audio and video belonging to the same
+    /// MediaStream. With at least two distinct accepted sending MIDs, the first selected
+    /// media with a real stream ID provides it; if all selected media have no MediaStream,
+    /// a new stream ID is generated. They retain their track IDs and CNAMEs. Missing,
+    /// rejected, receive-only and non-media MIDs are ignored. Other media are unchanged.
+    /// The association is reflected in the returned SDP and local media state, and persists
+    /// on those media until explicitly changed; a later ordinary accept_offer does not undo it.
+    ///
+    /// As with [`Self::accept_offer`], pending local changes are invalidated. The caller
+    /// must select media that actually share a source clock; grouping does not change RTP
+    /// timestamp generation or guarantee receiver synchronization.
+    pub fn accept_offer_with_local_stream_group(
+        mut self,
+        offer: SdpOffer,
+        group: &[Mid],
+    ) -> Result<SdpAnswer, RtcError> {
         debug!("Accept offer");
 
         // Invalidate any outstanding PendingOffer.
@@ -128,6 +149,40 @@ impl<'a> SdpApi<'a> {
 
         // Modify session with offer.
         apply_offer(&mut self.rtc.session, offer)?;
+
+        // Associate selected accepted senders before serializing the SDP, including
+        // SSRC msid attributes. Direction alone does not prove codec admission.
+        let mut selected = Vec::new();
+        for mid in group.iter().copied() {
+            if self
+                .rtc
+                .session
+                .media_by_mid(mid)
+                .is_some_and(|media| !media.disabled() && media.direction().is_sending())
+                && !selected.contains(&mid)
+            {
+                selected.push(mid);
+            }
+        }
+        if selected.len() > 1 {
+            let stream_id = selected
+                .iter()
+                .find_map(|mid| {
+                    let media = self.rtc.session.media_by_mid(*mid)?;
+                    let id = media.stream_id();
+                    (!id.is_empty() && id != "-").then(|| id.to_owned())
+                })
+                .unwrap_or_else(|| Msid::random().stream_id);
+            for mid in selected {
+                if let Some(media) = self.rtc.session.media_by_mid_mut(mid) {
+                    if media.stream_id() != stream_id {
+                        let mut msid = media.msid().clone();
+                        msid.stream_id.clone_from(&stream_id);
+                        media.set_msid(msid);
+                    }
+                }
+            }
+        }
 
         // Handle potentially new m=application line.
         let client = self.rtc.dtls.is_active().expect("DTLS active to be set");
