@@ -1872,3 +1872,70 @@ fn h264(pt: u8) -> PayloadParams {
         },
     )
 }
+
+/// The answerer's global CodecConfig still supports both codecs, but narrowing
+/// an inbound offer must constrain each MID's actual negotiated writer list.
+#[test]
+fn retain_media_payload_types_controls_actual_per_mid_negotiation() {
+    init_log();
+    init_crypto_default();
+
+    let mut config = Rtc::builder().clear_codecs();
+    config
+        .codec_config()
+        .add_h264(96.into(), Some(97.into()), true, 0x640028);
+    config
+        .codec_config()
+        .add_h265(98.into(), Some(99.into()), 1, 0, 150);
+    config.codec_config().enable_opus(true, false);
+    let now = Instant::now();
+    let mut receiver = config.clone().build(now);
+    let mut sender = config.build(now);
+    let mut change = receiver.sdp_api();
+    let a = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let b = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let audio = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (mut offer, pending) = change.apply().unwrap();
+
+    assert_eq!(offer.media_lines[0].rtp_params().len(), 2);
+    assert_eq!(offer.media_lines[1].rtp_params().len(), 2);
+    let audio_offer = offer.media_lines[2].clone();
+    let second = offer.media_lines[1].clone();
+    offer
+        .retain_media_payload_types(a, &[98.into(), 99.into()])
+        .unwrap();
+    assert_eq!(offer.media_lines[1], second);
+    offer
+        .retain_media_payload_types(b, &[96.into(), 97.into()])
+        .unwrap();
+    assert_eq!(offer.media_lines[2], audio_offer);
+
+    let answer = sender.sdp_api().accept_offer(offer).unwrap();
+    for (mid, pt, rtx, codec) in [
+        (a, 98.into(), 99.into(), Codec::H265),
+        (b, 96.into(), 97.into(), Codec::H264),
+    ] {
+        let m = answer
+            .media_lines
+            .iter()
+            .find(|line| line.mid() == mid)
+            .unwrap();
+        assert_eq!(m.pts, vec![pt, rtx]);
+        let params = m.rtp_params();
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].pt(), pt);
+        assert_eq!(params[0].resend(), Some(rtx));
+        assert_eq!(params[0].spec().codec, codec);
+        let writer = sender.writer(mid).unwrap();
+        let mut writer_params = writer.payload_params();
+        assert_eq!(writer_params.next().unwrap().spec().codec, codec);
+        assert!(writer_params.next().is_none());
+    }
+    assert!(
+        answer
+            .media_lines
+            .iter()
+            .any(|line| line.mid() == audio && !line.disabled)
+    );
+    receiver.sdp_api().accept_answer(pending, answer).unwrap();
+}
