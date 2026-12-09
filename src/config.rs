@@ -44,6 +44,7 @@ pub struct RtcConfig {
     pub(crate) stats_interval: Option<Duration>,
     pub(crate) intervals: RtcpReportIntervals,
     pub(crate) bwe_config: Option<BweConfig>,
+    pub(crate) bwe_pacing_factor: f64,
     pub(crate) reordering_size_audio: usize,
     pub(crate) reordering_size_video: usize,
     pub(crate) reordering_timeout_audio: Option<Duration>,
@@ -63,6 +64,7 @@ pub struct RtcConfig {
 #[derive(Debug, Clone)]
 pub(crate) struct BweConfig {
     pub(crate) initial_bitrate: Bitrate,
+    pub(crate) bounded_probing: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -505,6 +507,19 @@ impl RtcConfig {
         self
     }
 
+    /// Use feedback-gated probing and limit unverified media bursts.
+    ///
+    /// Call after enabling BWE. The desired bitrate remains opt-in through
+    /// [`Rtc::bwe()`]. This mode uses short paced bursts and does not raise its
+    /// send rate solely because media accumulates in the local queue. Consume
+    /// estimates to adapt encoded media or bound queued frames on a slow path.
+    pub fn set_bounded_bwe_probing(mut self, enabled: bool) -> Self {
+        if let Some(config) = self.bwe_config.as_mut() {
+            config.bounded_probing = enabled;
+        }
+        self
+    }
+
     /// The initial bitrate as set by [`Self::enable_bwe()`].
     ///
     /// ```
@@ -516,6 +531,28 @@ impl RtcConfig {
     /// ```
     pub fn bwe_initial_bitrate(&self) -> Option<Bitrate> {
         self.bwe_config.as_ref().map(|c| c.initial_bitrate)
+    }
+
+    /// Set the media pacing-rate multiplier for the current send-side bandwidth
+    /// estimate. The default is 1.1. A larger factor can drain a burst of
+    /// encoded media sooner, but can also increase network queueing or loss.
+    ///
+    /// This does not enable BWE, change the bandwidth estimate, request a probe,
+    /// change padding policy, or guarantee that the link can sustain the
+    /// resulting pacing rate. The initial pacer and queue policy are unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `factor` is finite and in the inclusive range 1.0 to 2.5.
+    pub fn set_bwe_pacing_factor(mut self, factor: f64) -> Self {
+        assert!(factor.is_finite() && (1.0..=2.5).contains(&factor));
+        self.bwe_pacing_factor = factor;
+        self
+    }
+
+    /// Configured media pacing-rate multiplier (even when BWE is disabled).
+    pub fn bwe_pacing_factor(&self) -> f64 {
+        self.bwe_pacing_factor
     }
 
     /// Sets the number of packets held back for reordering audio packets.
@@ -891,7 +928,10 @@ impl RtcConfig {
 
 impl BweConfig {
     fn new(initial_bitrate: Bitrate) -> Self {
-        Self { initial_bitrate }
+        Self {
+            initial_bitrate,
+            bounded_probing: false,
+        }
     }
 }
 
@@ -915,6 +955,7 @@ impl Default for RtcConfig {
                 valid_startup_sender_reports: false,
             },
             bwe_config: None,
+            bwe_pacing_factor: crate::pacer::PacerControl::DEFAULT_FACTOR,
             reordering_size_audio: 15,
             reordering_size_video: 30,
             reordering_timeout_audio: Some(Duration::from_secs(1)),
@@ -936,6 +977,39 @@ impl Default for RtcConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bwe_pacing_factor_default_and_cloning() {
+        assert_eq!(RtcConfig::default().bwe_pacing_factor(), 1.1);
+        let config = RtcConfig::new().set_bwe_pacing_factor(2.0);
+        assert_eq!(config.bwe_initial_bitrate(), None);
+        assert_eq!(
+            config
+                .clone()
+                .enable_bwe(Some(Bitrate::mbps(2)))
+                .bwe_pacing_factor(),
+            2.0
+        );
+        assert_eq!(config.clone().enable_bwe(None).bwe_pacing_factor(), 2.0);
+        for factor in [1.0, 2.5] {
+            assert_eq!(
+                RtcConfig::new()
+                    .set_bwe_pacing_factor(factor)
+                    .bwe_pacing_factor(),
+                factor
+            );
+        }
+    }
+
+    #[test]
+    fn bwe_pacing_factor_rejects_invalid_values() {
+        for factor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.99, 2.51] {
+            assert!(
+                std::panic::catch_unwind(|| RtcConfig::new().set_bwe_pacing_factor(factor))
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn sctp_max_message_size_round_trips() {

@@ -1641,6 +1641,9 @@ impl Rtc {
                     //
                 }
                 IceAgentEvent::IceConnectionStateChange(v) => {
+                    if matches!(v, IceConnectionState::Disconnected) {
+                        self.session.reset_bounded_bwe_path(self.last_now);
+                    }
                     return Ok(Some(Output::Event(Event::IceConnectionStateChange(v))));
                 }
                 IceAgentEvent::DiscoveredRecv { proto, source } => {
@@ -1655,6 +1658,13 @@ impl Rtc {
                     source,
                     destination,
                 } => {
+                    if self.send_addr.as_ref().is_some_and(|previous| {
+                        previous.proto != proto
+                            || previous.source != source
+                            || previous.destination != destination
+                    }) {
+                        self.session.reset_bounded_bwe_path(self.last_now);
+                    }
                     debug!(
                         "ICE nominated send from: {:?} to: {:?} with protocol {:?}",
                         Pii(source),

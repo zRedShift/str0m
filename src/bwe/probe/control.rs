@@ -56,6 +56,9 @@ pub struct ProbeControl {
     config: Config,
     next_timeout: Instant,
     enabled: bool,
+    pub(crate) bounded: bool,
+    bounded_first_probe_at: Option<Instant>,
+    bounded_confirmed_at: Option<Instant>,
 
     desired_bitrate: Option<Bitrate>,
     prev_desired: Option<Bitrate>,
@@ -75,7 +78,7 @@ pub struct ProbeControl {
 
     last_stagnant: Option<Instant>,
 
-    next_cluster_id: TwccClusterId,
+    pub(crate) next_cluster_id: TwccClusterId,
     pending: VecDeque<ProbeClusterConfig>,
 
     scheduled_exponential: Option<Instant>,
@@ -101,6 +104,9 @@ impl Default for ProbeControl {
         Self {
             config: Config::default(),
             enabled: false,
+            bounded: false,
+            bounded_first_probe_at: None,
+            bounded_confirmed_at: None,
             next_timeout: not_happening(),
             desired_bitrate: None,
             prev_desired: None,
@@ -151,6 +157,9 @@ impl ProbeControl {
     pub fn set_desired_bitrate(&mut self, v: Bitrate) {
         // Don't accept Bitrate::ZERO as first ever value.
         if self.desired_bitrate.is_none() && v.is_zero() {
+            return;
+        }
+        if self.bounded && self.desired_bitrate == Some(v) {
             return;
         }
         self.desired_bitrate = Some(v);
@@ -208,6 +217,22 @@ impl ProbeControl {
         self.next_timeout
     }
 
+    pub(crate) fn arm_bounded_initial_probe(&mut self, now: Instant) {
+        if self.bounded_first_probe_at.is_none() {
+            self.bounded_first_probe_at = Some(now + Duration::from_secs(1));
+            self.request_immediate();
+        }
+    }
+
+    pub(crate) fn confirm_bounded_capacity(&mut self, now: Instant) {
+        self.bounded_confirmed_at = Some(now);
+        self.request_immediate();
+    }
+
+    pub(crate) fn defer_bounded_probe_until(&mut self, until: Instant) {
+        self.next_timeout = self.next_timeout.max(until);
+    }
+
     pub fn handle_timeout(&mut self, now: Instant) -> Option<ProbeClusterConfig> {
         // Spurious call before timeout is due - ignore.
         if now < self.next_timeout {
@@ -242,6 +267,9 @@ impl ProbeControl {
         // Can't probe in certain bandwidth-limited states.
         if !self.can_probe(estimate) {
             return None;
+        }
+        if self.bounded {
+            return self.bounded_alr_probe(now, desired, estimate);
         }
 
         // Try each probe type in order - only one fires per timeout.
@@ -279,6 +307,53 @@ impl ProbeControl {
         if self.last_estimate_change.is_none() {
             self.last_estimate_change = Some(now);
         }
+    }
+
+    fn bounded_alr_probe(
+        &mut self,
+        now: Instant,
+        desired: Bitrate,
+        estimate: Bitrate,
+    ) -> Option<ProbeClusterConfig> {
+        let startup = self
+            .bounded_first_probe_at
+            .filter(|_| self.last_probe.is_none());
+        let followup = self
+            .bounded_confirmed_at
+            .map(|confirmed| confirmed + Duration::from_secs(1));
+        let fast_probe = startup.or(followup);
+        // Start with a modest cluster after feedback. Continue promptly only
+        // while the previous cluster measured the requested rate without loss.
+        let (due, scale) = if let Some(due) = fast_probe {
+            (due, 1.5)
+        } else {
+            let mut due = self.alr_start? + MIN_TIME_BETWEEN_ALR_PROBES;
+            if let Some(last) = self.last_probe {
+                let grew = last
+                    .was_estimate
+                    .is_some_and(|previous| estimate > previous * 1.03);
+                let cooldown = if grew {
+                    MIN_TIME_BETWEEN_ALR_PROBES
+                } else {
+                    MIN_TIME_BETWEEN_STAGNANT_PROBES
+                };
+                due = due.max(last.when + cooldown);
+            }
+            (due, 1.30)
+        };
+        let target = (estimate * scale).min(desired);
+        if target <= estimate * 1.10 {
+            self.bounded_confirmed_at = None;
+            return None;
+        }
+        if now < due {
+            self.next_timeout = due;
+            return None;
+        }
+        self.bounded_confirmed_at = None;
+        self.queue_probe(target, ProbeKind::PeriodicAlr, desired, now);
+        self.next_timeout = now + MIN_TIME_BETWEEN_ALR_PROBES;
+        self.pending.pop_front()
     }
 
     fn maybe_initial(&mut self, now: Instant, desired: Bitrate, estimate: Bitrate) -> bool {
@@ -700,6 +775,67 @@ impl BandwidthLimitedCause {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn bounded_startup_gives_one_capped_probe_after_first_feedback() {
+        let mut controller = ProbeControl::new();
+        controller.bounded = true;
+        controller.enable(true);
+        let now = Instant::now();
+        let estimate = Bitrate::kbps(950);
+        let desired = Bitrate::kbps(1_200);
+        controller.set_desired_bitrate(desired);
+        controller.set_estimated_bitrate(estimate, BandwidthLimitedCause::DelayBasedLimited);
+        assert!(controller.handle_timeout(now).is_none());
+
+        controller.arm_bounded_initial_probe(now);
+        assert!(controller.handle_timeout(now).is_none());
+        controller.arm_bounded_initial_probe(now + Duration::from_millis(500));
+
+        let due = now + Duration::from_secs(1);
+        let probe = controller.handle_timeout(due).unwrap();
+        assert_eq!(probe.target_bitrate(), desired);
+        assert!(controller.handle_timeout(due).is_none());
+        assert!(
+            controller
+                .handle_timeout(due + Duration::from_secs(20))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn bounded_alr_probe_steps_once_and_backs_off_without_gain() {
+        let mut controller = ProbeControl::new();
+        controller.bounded = true;
+        controller.enable(true);
+        let now = Instant::now();
+        let estimate = Bitrate::kbps(2_100);
+        controller.set_desired_bitrate(Bitrate::mbps(5));
+        controller.set_estimated_bitrate(estimate, BandwidthLimitedCause::DelayBasedLimited);
+        controller.set_alr_start_time(now);
+        assert!(controller.handle_timeout(now).is_none());
+
+        let first = now + MIN_TIME_BETWEEN_ALR_PROBES;
+        let probe = controller.handle_timeout(first).unwrap();
+        assert_eq!(probe.target_bitrate(), estimate * 1.30);
+        assert!(probe.is_alr_probe());
+        assert!(controller.handle_timeout(first).is_none());
+        let next = first + MIN_TIME_BETWEEN_ALR_PROBES;
+        assert!(controller.handle_timeout(next).is_none());
+
+        let higher = Bitrate::kbps(2_400);
+        controller.set_estimated_bitrate(higher, BandwidthLimitedCause::DelayBasedLimited);
+        let probe = controller.handle_timeout(next).unwrap();
+        assert_eq!(probe.target_bitrate(), higher * 1.30);
+        assert!(controller.handle_timeout(next).is_none());
+
+        controller.set_estimated_bitrate(higher, BandwidthLimitedCause::LossLimitedBwe);
+        assert!(
+            controller
+                .handle_timeout(next + Duration::from_secs(60))
+                .is_none()
+        );
+    }
 
     #[test]
     fn initial_exponential_probes_are_queued_and_emitted_one_per_tick() {

@@ -27,6 +27,12 @@ impl PacerImpl {
         PacerImpl::LeakyBucket(LeakyBucketPacer::new(rate))
     }
 
+    pub fn congestion_limited(rate: Bitrate) -> PacerImpl {
+        let mut pacer = LeakyBucketPacer::new(rate);
+        pacer.limit_bursts_and_queue_drain();
+        PacerImpl::LeakyBucket(pacer)
+    }
+
     pub fn null() -> PacerImpl {
         PacerImpl::Null(NullPacer::default())
     }
@@ -44,6 +50,12 @@ impl PacerImpl {
         match self {
             PacerImpl::Null(_) => None,
             PacerImpl::LeakyBucket(v) => v.active_cluster(),
+        }
+    }
+
+    pub fn clear_probes(&mut self) {
+        if let PacerImpl::LeakyBucket(pacer) = self {
+            pacer.clear_probes();
         }
     }
 

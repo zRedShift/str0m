@@ -70,6 +70,13 @@ impl AlrDetector {
         }
     }
 
+    pub(crate) fn use_current_googcc_defaults(&mut self) {
+        // Match str0m upstream 2ada76ad and GoogCC's effective ALR trial defaults.
+        self.bandwidth_usage_ratio = 0.80;
+        self.start_budget_level_ratio = 0.40;
+        self.stop_budget_level_ratio = -0.60;
+    }
+
     /// Advance the budget through complete media silence. Keep WebRTC's
     /// packet-driven updates while media is flowing: frequent zero-byte updates
     /// would round away fractional byte credit and change ALR transitions.

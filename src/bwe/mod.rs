@@ -54,12 +54,15 @@ pub(crate) use probe::ProbeClusterConfig;
 const INITIAL_BITRATE_WINDOW: Duration = Duration::from_millis(500);
 const BITRATE_WINDOW: Duration = Duration::from_millis(150);
 const STARTUP_PHASE: Duration = Duration::from_secs(2);
+const BOUNDED_PROBE_FEEDBACK_AGE: Duration = Duration::from_secs(1);
 
 pub struct Bwe {
     bwe: SendSideBandwidthEstimator,
     desired_bitrate: Bitrate,
     minimum_bitrate: Bitrate,
     smoother: EstimateSmoother,
+    initial_bitrate: Bitrate,
+    path_started_at: Option<Instant>,
 }
 
 impl Bwe {
@@ -70,6 +73,8 @@ impl Bwe {
             desired_bitrate: Bitrate::ZERO,
             minimum_bitrate: Bitrate::ZERO,
             smoother: EstimateSmoother::new(),
+            initial_bitrate: initial,
+            path_started_at: None,
         }
     }
 
@@ -90,7 +95,29 @@ impl Bwe {
     }
 
     pub fn reset(&mut self, init_bitrate: Bitrate) {
+        self.initial_bitrate = init_bitrate;
         self.bwe.reset(init_bitrate);
+    }
+
+    pub fn enable_bounded_probing(&mut self) {
+        self.bwe.enable_bounded_probing();
+        self.bwe
+            .alr_detector
+            .set_estimated_bitrate(self.initial_bitrate);
+    }
+
+    pub fn is_bounded(&self) -> bool {
+        self.bwe.probe_control.bounded
+    }
+
+    pub fn reset_bounded_path(&mut self, now: Instant) -> bool {
+        if !self.is_bounded() {
+            return false;
+        }
+        self.reset(self.initial_bitrate);
+        self.path_started_at = Some(now);
+        self.smoother = EstimateSmoother::new();
+        true
     }
 
     pub fn update<'t>(
@@ -98,7 +125,13 @@ impl Bwe {
         records: impl Iterator<Item = &'t crate::rtp_::TwccSendRecord>,
         now: Instant,
     ) {
-        self.bwe.update(records, now);
+        let path_started_at = self.path_started_at;
+        self.bwe.update(
+            records.filter(|record| {
+                path_started_at.is_none_or(|start| record.local_send_time() >= start)
+            }),
+            now,
+        );
     }
 
     pub fn poll_estimate(&mut self) -> Option<Bitrate> {
@@ -142,6 +175,9 @@ struct SendSideBandwidthEstimator {
     probe_estimator: ProbeEstimator,
     // First nonempty transport feedback; starts loss estimation and enables ALR probing.
     started_at: Option<Instant>,
+    last_acked_feedback: Option<Instant>,
+    last_congested_feedback: Option<Instant>,
+    last_accepted_probe: Option<TwccClusterId>,
     alr_detector: AlrDetector,
     link_capacity_estimator: LinkCapacityEstimator,
     last_updated_estimate: Option<Bitrate>,
@@ -165,6 +201,9 @@ impl SendSideBandwidthEstimator {
             probe_control: ProbeControl::new(),
             probe_estimator: ProbeEstimator::new(),
             started_at: None,
+            last_acked_feedback: None,
+            last_congested_feedback: None,
+            last_accepted_probe: None,
             alr_detector,
             link_capacity_estimator: LinkCapacityEstimator::new(),
             last_updated_estimate: None,
@@ -187,6 +226,11 @@ impl SendSideBandwidthEstimator {
         self.alr_detector.on_bytes_sent(bytes, now);
     }
 
+    fn enable_bounded_probing(&mut self) {
+        self.probe_control.bounded = true;
+        self.alr_detector.use_current_googcc_defaults();
+    }
+
     /// Record a packet from a TWCC report.
     pub fn update<'t>(&mut self, records: impl Iterator<Item = &'t TwccSendRecord>, now: Instant) {
         let send_records: Vec<_> = records.collect();
@@ -194,20 +238,6 @@ impl SendSideBandwidthEstimator {
             return;
         }
         let _ = self.started_at.get_or_insert(now);
-
-        // Feed records to probe estimator for analysis and process any new probe results
-        let mut latest_probe_result = None;
-        for (config, bitrate) in self.probe_estimator.update(send_records.iter().copied()) {
-            latest_probe_result = Some(bitrate);
-
-            // Update link capacity estimator for every successful ALR probe, not just the latest.
-            // The estimator internally takes the max of all probe results, building up knowledge
-            // of proven link capacity. This differs from the delay controller, which only receives
-            // the latest probe result (matching WebRTC's FetchAndResetLastEstimatedBitrate behavior).
-            if config.is_alr_probe() {
-                self.link_capacity_estimator.update_from_probe(bitrate, now);
-            }
-        }
 
         let mut acked_packets = vec![];
 
@@ -222,6 +252,44 @@ impl SendSideBandwidthEstimator {
             };
             acked_packets.push(acked_packet);
             max_rtt = max_rtt.max(record.rtt());
+        }
+        let bounded = self.probe_control.bounded;
+        if bounded {
+            if !acked_packets.is_empty() {
+                self.last_acked_feedback = Some(now);
+                self.probe_control.arm_bounded_initial_probe(now);
+            }
+            if lost != 0 || self.is_overusing() {
+                self.last_congested_feedback = Some(now);
+            }
+        }
+
+        let accept_probe = !bounded || self.feedback_allows_bounded_probe(now);
+        let estimate_before_probe = self.last_estimate();
+        let mut latest_probe_result = None;
+        for (config, mut bitrate) in self.probe_estimator.update(send_records.iter().copied()) {
+            if !accept_probe {
+                continue;
+            }
+            if bounded {
+                // Leave headroom when the probe crosses a narrow path. A short
+                // cluster can briefly see more than the sustainable rate.
+                let confirms_target = bitrate >= config.target_bitrate() * 0.90;
+                bitrate = bitrate.min(config.target_bitrate()) * 0.90;
+                if self.last_accepted_probe == Some(config.cluster())
+                    || estimate_before_probe.is_some_and(|previous| bitrate <= previous * 1.03)
+                {
+                    continue;
+                }
+                self.last_accepted_probe = Some(config.cluster());
+                if confirms_target {
+                    self.probe_control.confirm_bounded_capacity(now);
+                }
+            }
+            latest_probe_result = Some(bitrate);
+            if config.is_alr_probe() {
+                self.link_capacity_estimator.update_from_probe(bitrate, now);
+            }
         }
         acked_packets.sort_by(AckedPacket::order_by_receive_time);
 
@@ -342,6 +410,11 @@ impl SendSideBandwidthEstimator {
         }
 
         self.probe_control.enable(do_probe);
+        if self.probe_control.bounded && !self.feedback_allows_bounded_probe(now) {
+            self.probe_control
+                .defer_bounded_probe_until(now + BITRATE_WINDOW);
+            return None;
+        }
 
         // Timeout-driven probe logic (WebRTC `Process()` equivalent).
         self.probe_control.handle_timeout(now)
@@ -353,7 +426,7 @@ impl SendSideBandwidthEstimator {
             return;
         };
         // Did it change?
-        if self.last_updated_estimate == Some(estimate) {
+        if self.last_updated_estimate == Some(estimate) && !self.probe_control.bounded {
             return;
         }
 
@@ -364,6 +437,15 @@ impl SendSideBandwidthEstimator {
 
         // Don't update until this changes.
         self.last_updated_estimate = Some(estimate);
+    }
+
+    fn feedback_allows_bounded_probe(&self, now: Instant) -> bool {
+        self.last_acked_feedback
+            .is_some_and(|at| now.saturating_duration_since(at) <= BOUNDED_PROBE_FEEDBACK_AGE)
+            && self
+                .last_congested_feedback
+                .is_none_or(|at| now.saturating_duration_since(at) >= BOUNDED_PROBE_FEEDBACK_AGE)
+            && !self.is_overusing()
     }
 
     fn bandwidth_limited_cause(&self) -> BandwidthLimitedCause {
@@ -421,7 +503,14 @@ impl SendSideBandwidthEstimator {
     }
 
     pub fn reset(&mut self, init_bitrate: Bitrate) {
+        let bounded = self.probe_control.bounded;
+        let next_cluster_id = self.probe_control.next_cluster_id;
         *self = Self::new(init_bitrate);
+        if bounded {
+            self.enable_bounded_probing();
+            self.alr_detector.set_estimated_bitrate(init_bitrate);
+            self.probe_control.next_cluster_id = next_cluster_id;
+        }
     }
 }
 

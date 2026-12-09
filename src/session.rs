@@ -167,8 +167,15 @@ impl Session {
         }
         let (pacer, bwe) = if let Some(config) = &config.bwe_config {
             let rate = config.initial_bitrate;
-            let pacer = PacerImpl::leaky_bucket(rate * 2.0);
-            let bwe = Bwe::new(rate);
+            let pacer = if config.bounded_probing {
+                PacerImpl::congestion_limited(rate)
+            } else {
+                PacerImpl::leaky_bucket(rate * 2.0)
+            };
+            let mut bwe = Bwe::new(rate);
+            if config.bounded_probing {
+                bwe.enable_bounded_probing();
+            }
             (pacer, Some(bwe))
         } else {
             (PacerImpl::null(), None)
@@ -206,7 +213,7 @@ impl Session {
             bwe_last_event: None,
             enable_twcc_feedback: false,
             pacer,
-            pacer_control: PacerControl::new(),
+            pacer_control: PacerControl::new(config.bwe_pacing_factor),
             poll_packet_buf: vec![0; 2000],
             pending_packet: None,
             media_bytes_rx: 0,
@@ -1414,6 +1421,18 @@ impl Session {
         }
     }
 
+    pub fn reset_bounded_bwe_path(&mut self, now: Instant) {
+        if self
+            .bwe
+            .as_mut()
+            .is_some_and(|bwe| bwe.reset_bounded_path(now))
+        {
+            self.pacer.clear_probes();
+            self.streams.set_probe_media(None);
+            self.configure_pacer();
+        }
+    }
+
     #[allow(dead_code)]
     pub fn line_count(&self) -> usize {
         self.medias.len() + if self.app.is_some() { 1 } else { 0 }
@@ -1444,7 +1463,21 @@ impl Session {
         let is_overuse = bwe.is_overusing();
         let minimum = bwe.minimum_bitrate();
 
+        let bounded = bwe.is_bounded();
         let has_active_media = self.has_active_outgoing_media();
+
+        if bounded {
+            if !has_active_media {
+                // A peer without negotiated TWCC cannot support this pacer.
+                // Preserve ordinary send behavior instead of pinning it to
+                // the conservative initial estimate for the whole session.
+                self.pacer = PacerImpl::null();
+                return;
+            }
+            if matches!(self.pacer, PacerImpl::Null(_)) {
+                self.pacer = PacerImpl::congestion_limited(current_estimate);
+            }
+        }
 
         // Calculate pacing and padding rates
         let result =

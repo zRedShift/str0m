@@ -26,6 +26,7 @@ pub struct LeakyBucketPacer {
     pacing_bitrate: Bitrate,
     /// Adjusted pacing bitrate for when we need to drain queues.
     adjusted_bitrate: Bitrate,
+    congestion_limited: bool,
     /// The bitrate at which to send padding packets when the pacing rate isn't being achieved.
     padding_bitrate: Bitrate,
     /// The last time we refreshed media debt and potentially adjusted the bitrate.
@@ -170,6 +171,7 @@ impl LeakyBucketPacer {
         Self {
             pacing_bitrate: initial_pacing_bitrate,
             adjusted_bitrate: Bitrate::ZERO,
+            congestion_limited: false,
             padding_bitrate: Bitrate::ZERO,
             last_handle_time: None,
             last_emitted: None,
@@ -185,6 +187,10 @@ impl LeakyBucketPacer {
         }
     }
 
+    pub(crate) fn limit_bursts_and_queue_drain(&mut self) {
+        self.congestion_limited = true;
+    }
+
     /// Start executing a probe cluster.
     ///
     /// The pacer will pace at the probe's target bitrate and track packets sent.
@@ -192,6 +198,12 @@ impl LeakyBucketPacer {
     pub(crate) fn start_probe(&mut self, config: ProbeClusterConfig) {
         trace!(?config, "Probe start");
         self.probe_queue.push_back(ProbeClusterState::new(config));
+        self.request_immediate_timeout();
+    }
+
+    pub(crate) fn clear_probes(&mut self) {
+        self.probe_queue.clear();
+        self.completed_probe = None;
         self.request_immediate_timeout();
     }
 
@@ -295,7 +307,12 @@ impl LeakyBucketPacer {
                     let drain_debt_time = self.media_debt / self.adjusted_bitrate;
                     // Limit the burst to MAX_BURST_SIZE so high bitrates don't overfill socket
                     // buffers. Below ~12.6 Mbps this is PACING.
-                    let burst_interval = PACING.min(MAX_BURST_SIZE / self.adjusted_bitrate);
+                    let burst_window = if self.congestion_limited {
+                        Duration::from_millis(5)
+                    } else {
+                        PACING
+                    };
+                    let burst_interval = burst_window.min(MAX_BURST_SIZE / self.adjusted_bitrate);
                     let next_send_offset = if drain_debt_time >= burst_interval {
                         // If we have incurred too much debt, wait for it to clear before sending.
                         // again.
@@ -359,6 +376,12 @@ impl LeakyBucketPacer {
         } else {
             self.pacing_bitrate
         };
+
+        // Sending faster just because the local queue grows overflows a narrow
+        // network queue and turns recoverable encoder overshoot into packet loss.
+        if self.congestion_limited {
+            return;
+        }
 
         let (queue_time, queued_packets, queue_size) =
             self.queue_states
