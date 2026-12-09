@@ -78,6 +78,7 @@ pub struct TestRtc {
     pub events: Vec<(Instant, Event)>,
     pub pending: Netem<PendingPacket>,
     pub forced_time_advance: Duration,
+    record_actual_input_clock: bool,
 }
 
 impl TestRtc {
@@ -116,6 +117,7 @@ impl TestRtc {
             events: vec![],
             pending: Netem::new(NetemConfig::new()),
             forced_time_advance: Duration::from_millis(10),
+            record_actual_input_clock: false,
         }
     }
 
@@ -124,6 +126,13 @@ impl TestRtc {
     /// Should be set to the packet interval for the target bitrate (e.g., 0.2ms for 50 Mbps).
     pub fn set_forced_time_advance(&mut self, duration: Duration) {
         self.forced_time_advance = duration;
+    }
+
+    /// Opt-in actual Input/timeout instant for event receipts. The ordinary
+    /// harness historically records its scheduled progress cursor (last),
+    /// which may advance independently while packets share an arrival time.
+    pub fn set_record_actual_input_clock(&mut self) {
+        self.record_actual_input_clock = true;
     }
 
     /// Configure network emulation for incoming traffic to this RTC.
@@ -373,7 +382,12 @@ fn rtc_poll_to_timeout(
                 other_netem.handle_input(NetemInput::Packet(time, packet));
             }
             Output::Event(v) => {
-                rtc.events.push((rtc.last, v));
+                let at = if rtc.record_actual_input_clock {
+                    time
+                } else {
+                    rtc.last
+                };
+                rtc.events.push((at, v));
             }
         }
     }

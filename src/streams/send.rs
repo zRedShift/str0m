@@ -35,6 +35,10 @@ use super::send_stats::StreamTxStats;
 /// requests smaller than this we use blank packets instead.
 const MIN_SPURIOUS_PADDING_SIZE: usize = 50;
 
+// Separate the first two audio SRs by a little more than a receiver's
+// nominal 1s synchronization polling interval.
+const STARTUP_AUDIO_SR_INTERVAL: Duration = Duration::from_millis(1200);
+
 pub const DEFAULT_RTX_CACHE_DURATION: Duration = Duration::from_secs(3);
 
 pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = Some(0.15f32);
@@ -115,8 +119,12 @@ pub struct StreamTx {
     /// When we last sent something for this encoded stream, packet or RTCP.
     last_used: Instant,
 
-    /// Last written media + wallclock time.
+    /// Last written media + wallclock time (legacy sender-report anchor).
     rtp_and_wallclock: Option<(u32, Instant)>,
+
+    /// Exact clocked RTP time and media wallclock of the last successfully
+    /// serialized regular packet in this SSRC epoch, for opt-in reports.
+    serialized_sr_anchor: Option<(MediaTime, Instant)>,
 
     /// Queue of packets to send.
     ///
@@ -150,6 +158,15 @@ pub struct StreamTx {
 
     /// Last time we produced a SR.
     last_sender_report: Instant,
+
+    /// Successfully serialized regular RTP packets in this SSRC epoch.
+    regular_rtp_polls: u64,
+
+    /// Valid startup audio SRs produced in this SSRC epoch (saturates at two).
+    startup_audio_sr_count: u8,
+
+    /// Regular RTP poll count at the last startup audio SR.
+    startup_audio_sr_rtp_polls: u64,
 
     /// If we have a pending incoming keyframe request.
     pending_request_keyframe: Option<KeyframeRequestKind>,
@@ -373,6 +390,7 @@ impl StreamTx {
             last_sent_seq_no: SeqNo::default(),
             last_used: already_happened(),
             rtp_and_wallclock: None,
+            serialized_sr_anchor: None,
             send_queue: SendQueue::new(),
             queue_info: None,
             unpaced: None,
@@ -382,6 +400,9 @@ impl StreamTx {
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
             last_sender_report: already_happened(),
+            regular_rtp_polls: 0,
+            startup_audio_sr_count: 0,
+            startup_audio_sr_rtp_polls: 0,
             pending_request_keyframe: None,
             pending_request_remb: None,
             stats: StreamTxStats::new(enable_stats),
@@ -552,7 +573,7 @@ impl StreamTx {
             last_sender_info: None,
         };
 
-        self.send_queue.push(packet);
+        self.send_queue.push(packet, wallclock);
     }
 
     fn padding_enabled(&self) -> bool {
@@ -786,6 +807,7 @@ impl StreamTx {
         let seq_no = next.seq_no;
         if next.kind == NextPacketKind::Regular {
             self.last_sent_seq_no = seq_no;
+            self.regular_rtp_polls += 1;
         }
 
         self.last_used = now;
@@ -807,10 +829,13 @@ impl StreamTx {
 
         if pop_send_queue {
             // poll_packet_regular leaves the packet in the head of the send_queue
-            let pkt = self
+            let (pkt, media_wallclock) = self
                 .send_queue
                 .pop(now)
                 .expect("head of send_queue to be there");
+            // Only this successful regular serialization may establish the
+            // SR anchor. pkt.time has the actual negotiated RTP clock rate.
+            self.serialized_sr_anchor = Some((pkt.time, media_wallclock));
             if pkt.nackable {
                 self.rtx_cache.cache_sent_packet(pkt, now);
             }
@@ -1004,7 +1029,36 @@ impl StreamTx {
             // First handle_timeout sets the kind. No sender report until then.
             return not_happening();
         }
-        self.last_sender_report + intervals.for_audio(self.is_audio())
+        let regular_deadline = self.last_sender_report + intervals.for_audio(self.is_audio());
+        if !intervals.valid_startup_sender_reports {
+            return regular_deadline;
+        }
+
+        // Writer::write alone only queues media. The clock rate is known after
+        // successful regular packet serialization. Count that poll in this
+        // SSRC epoch (not padding/RTX or a clock rate left from a prior SSRC).
+        let Some(wallclock) = self.valid_sr_wallclock() else {
+            return not_happening();
+        };
+
+        let deadline = match (self.is_audio(), self.startup_audio_sr_count) {
+            // First useful report promptly after regular RTP is available.
+            (true, 0) => already_happened(),
+            // Do not spend the second early report on silence/muted media.
+            (true, 1) if self.regular_rtp_polls == self.startup_audio_sr_rtp_polls => {
+                return not_happening();
+            }
+            (true, 1) => self.last_sender_report + STARTUP_AUDIO_SR_INTERVAL,
+            _ => regular_deadline,
+        };
+        // A future media wallclock is not a valid current RTP mapping. Schedule
+        // a future wake instead of remaining immediately due and emitting zero.
+        deadline.max(wallclock)
+    }
+
+    fn valid_sr_wallclock(&self) -> Option<Instant> {
+        let (_, wallclock) = self.serialized_sr_anchor?;
+        (self.kind.is_some() && self.regular_rtp_polls != 0).then_some(wallclock)
     }
 
     pub(crate) fn poll_keyframe_request(&mut self) -> Option<KeyframeRequestKind> {
@@ -1084,8 +1138,34 @@ impl StreamTx {
         now >= self.sender_report_at(intervals)
     }
 
-    pub(crate) fn create_sr_and_update(&mut self, now: Instant, feedback: &mut VecDeque<Rtcp>) {
-        let sr = self.create_sender_report(now);
+    pub(crate) fn create_sr_and_update(
+        &mut self,
+        now: Instant,
+        intervals: RtcpReportIntervals,
+        feedback: &mut VecDeque<Rtcp>,
+    ) {
+        // One due stream causes its MID siblings to be co-reported. Validate
+        // each sibling here as well as in its own scheduler. Do not consume
+        // an audio stream's second startup report early via a sibling.
+        let rtp_time = if intervals.valid_startup_sender_reports {
+            if self.valid_sr_wallclock().is_none() {
+                return;
+            }
+            if self.is_audio() && self.startup_audio_sr_count == 1 && !self.need_sr(now, intervals)
+            {
+                return;
+            }
+            let Some((rtp_time, wallclock)) = self.serialized_sr_anchor else {
+                return;
+            };
+            let Some(rtp_time) = Self::serialized_rtp_time_at(now, rtp_time, wallclock) else {
+                return;
+            };
+            rtp_time
+        } else {
+            self.current_rtp_time(now).unwrap_or(MediaTime::ZERO)
+        };
+        let sr = self.create_sender_report(now, rtp_time);
 
         trace!("Created feedback SR: {:?}", sr);
         feedback.push_back(Rtcp::SenderReport(sr));
@@ -1096,11 +1176,18 @@ impl StreamTx {
 
         // Update timestamp to move time when next is created.
         self.last_sender_report = now;
+        if intervals.valid_startup_sender_reports
+            && self.is_audio()
+            && self.startup_audio_sr_count < 2
+        {
+            self.startup_audio_sr_count += 1;
+            self.startup_audio_sr_rtp_polls = self.regular_rtp_polls;
+        }
     }
 
-    fn create_sender_report(&self, now: Instant) -> SenderReport {
+    fn create_sender_report(&self, now: Instant, rtp_time: MediaTime) -> SenderReport {
         SenderReport {
-            sender_info: self.sender_info(now),
+            sender_info: self.sender_info(now, rtp_time),
             reports: ReportList::new(),
         }
     }
@@ -1122,9 +1209,7 @@ impl StreamTx {
         Some(d)
     }
 
-    fn sender_info(&self, now: Instant) -> SenderInfo {
-        let rtp_time = self.current_rtp_time(now).unwrap_or(MediaTime::ZERO);
-
+    fn sender_info(&self, now: Instant, rtp_time: MediaTime) -> SenderInfo {
         SenderInfo {
             ssrc: self.ssrc,
             ntp_time: now.to_system_time(),
@@ -1139,10 +1224,11 @@ impl StreamTx {
         // We use that as an offset to current time (now), to calculate the
         // current RTP time.
         let (t_u32, w) = self.rtp_and_wallclock?;
-
         let clock_rate = self.clock_rate?;
-        let t = MediaTime::new(t_u32 as u64, clock_rate);
+        Self::rtp_time_at(now, MediaTime::new(t_u32 as u64, clock_rate), w)
+    }
 
+    fn rtp_time_at(now: Instant, t: MediaTime, w: Instant) -> Option<MediaTime> {
         // Wallclock needs to be in the past.
         if w > now {
             let delta = w - now;
@@ -1154,7 +1240,17 @@ impl StreamTx {
         // This might be in the wrong base.
         let rtp_time = t + offset.into();
 
-        Some(rtp_time.rebase(clock_rate))
+        Some(rtp_time.rebase(t.frequency()))
+    }
+
+    fn serialized_rtp_time_at(now: Instant, t: MediaTime, w: Instant) -> Option<MediaTime> {
+        let offset = now.checked_duration_since(w)?;
+        // Project in the packet's own RTP tick domain. Rebasing the anchor to
+        // microseconds and back can discard a tick even for zero elapsed time
+        // (e.g. near a 90kHz RTP wrap). The 32-bit SR wire value naturally wraps.
+        let ticks = offset.as_nanos() * u128::from(t.denom()) / 1_000_000_000;
+        let numer = u128::from(t.numer()) + ticks;
+        Some(MediaTime::new(numer as u64, t.frequency()))
     }
 
     pub(crate) fn next_seq_no(&mut self) -> SeqNo {
@@ -1343,7 +1439,11 @@ impl StreamTx {
         // Reset timing related fields
         self.last_used = already_happened();
         self.rtp_and_wallclock = None;
+        self.serialized_sr_anchor = None;
         self.last_sender_report = already_happened();
+        self.regular_rtp_polls = 0;
+        self.startup_audio_sr_count = 0;
+        self.startup_audio_sr_rtp_polls = 0;
 
         // Reset blank packet's SSRC
         self.blank_packet.header.ssrc = new_ssrc;
@@ -1580,6 +1680,407 @@ mod test {
         assert_eq!(snapshot.packet_count, 1);
     }
 
+    fn startup_sr_intervals() -> RtcpReportIntervals {
+        crate::RtcConfig::new()
+            .set_valid_startup_sender_reports(true)
+            .intervals
+    }
+
+    fn startup_sr_stream(kind: MediaKind) -> StreamTx {
+        let mut stream = StreamTx::new(42.into(), None, MidRid("sr".into(), None), false, 1200);
+        stream.kind = Some(kind);
+        stream.cname = Some("startup-sr-test".into());
+        stream
+    }
+
+    fn startup_sr_poll_regular(stream: &mut StreamTx, now: Instant) {
+        let mut codecs = CodecConfig::new_with_defaults();
+        codecs.enable_pcmu(true, false);
+        let exts = ExtensionMap::standard();
+        let mut buf = vec![];
+        let prior = stream.regular_rtp_polls;
+        let packet = stream
+            .poll_packet(now, &exts, None, codecs.params(), &mut buf)
+            .expect("regular RTP must be serialized");
+        assert!(!packet.is_padding);
+        assert_eq!(stream.regular_rtp_polls, prior + 1);
+    }
+
+    fn startup_sr_write(
+        stream: &mut StreamTx,
+        pt: Pt,
+        seq: u64,
+        timestamp: u32,
+        wallclock: Instant,
+        now: Instant,
+    ) {
+        stream.write_rtp(RtpWrite::new(
+            pt,
+            seq.into(),
+            timestamp,
+            wallclock,
+            vec![1, 2, 3],
+        ));
+        stream.send_queue.handle_timeout(now);
+    }
+
+    fn startup_sr_create(
+        stream: &mut StreamTx,
+        now: Instant,
+        intervals: RtcpReportIntervals,
+    ) -> Option<SenderInfo> {
+        let mut feedback = VecDeque::new();
+        stream.create_sr_and_update(now, intervals, &mut feedback);
+        let Some(Rtcp::SenderReport(report)) = feedback.pop_front() else {
+            assert!(feedback.is_empty());
+            return None;
+        };
+        assert!(matches!(
+            feedback.pop_front(),
+            Some(Rtcp::SourceDescription(_))
+        ));
+        assert!(feedback.is_empty());
+        Some(report.sender_info)
+    }
+
+    #[test]
+    fn startup_sender_reports_are_explicitly_opt_in() {
+        let stock = crate::RtcConfig::new();
+        let enabled = stock.clone().set_valid_startup_sender_reports(true);
+        assert!(!stock.valid_startup_sender_reports());
+        assert!(enabled.valid_startup_sender_reports());
+        assert!(
+            !enabled
+                .clone()
+                .set_valid_startup_sender_reports(false)
+                .valid_startup_sender_reports()
+        );
+        let now = Instant::now();
+        let mut stream = startup_sr_stream(MediaKind::Audio);
+        // Preserve the existing default-off behavior exactly, including premedia SR.
+        assert!(stream.need_sr(now, stock.intervals));
+        let info = startup_sr_create(&mut stream, now, stock.intervals).unwrap();
+        assert_eq!(info.rtp_time, MediaTime::ZERO);
+        assert_eq!(info.sender_packet_count, 0);
+        assert_eq!(
+            stream.sender_report_at(stock.intervals),
+            now + Duration::from_secs(5)
+        );
+        assert_eq!(stream.startup_audio_sr_count, 0);
+    }
+
+    #[test]
+    fn startup_sender_reports_require_regular_rtp_and_two_audio_reports_only() {
+        let intervals = startup_sr_intervals();
+        let now = Instant::now();
+        let mut stream = startup_sr_stream(MediaKind::Audio);
+        assert_eq!(stream.sender_report_at(intervals), not_happening());
+        assert!(startup_sr_create(&mut stream, now, intervals).is_none());
+
+        // Queueing is not delivery; same-MID co-report cannot bypass the gate.
+        startup_sr_write(&mut stream, 111.into(), 0, 4800, now, now);
+        assert_eq!(stream.sender_report_at(intervals), not_happening());
+        assert!(startup_sr_create(&mut stream, now, intervals).is_none());
+        assert_eq!(stream.last_sender_report, already_happened());
+        startup_sr_poll_regular(&mut stream, now);
+        assert!(stream.need_sr(now, intervals));
+        let first = startup_sr_create(&mut stream, now, intervals).unwrap();
+        assert_eq!(first.rtp_time.numer(), 4800);
+        assert_eq!(first.rtp_time.denom(), 48_000);
+        assert_eq!(first.sender_packet_count, 1);
+        assert_eq!(first.sender_octet_count, 3);
+        assert_eq!(first.ntp_time, now.to_system_time());
+        assert_eq!(stream.startup_audio_sr_count, 1);
+
+        // Without intervening regular RTP, a mute/pause cannot consume report 2.
+        assert_eq!(stream.sender_report_at(intervals), not_happening());
+        assert!(startup_sr_create(&mut stream, now + Duration::from_secs(2), intervals).is_none());
+        let later = now + Duration::from_millis(400);
+        startup_sr_write(&mut stream, 111.into(), 1, 24_000, later, later);
+        startup_sr_poll_regular(&mut stream, later);
+        let expected = now + Duration::from_millis(1200);
+        assert_eq!(stream.sender_report_at(intervals), expected);
+        // A sibling that is due early must not steal this report's spacing.
+        assert!(startup_sr_create(&mut stream, later, intervals).is_none());
+        assert!(!stream.need_sr(expected - Duration::from_millis(1), intervals));
+        assert!(stream.need_sr(expected, intervals));
+        let second = startup_sr_create(&mut stream, expected, intervals).unwrap();
+        assert_eq!(second.rtp_time.numer(), 62_400);
+        assert_eq!(second.sender_packet_count, 2);
+        assert_eq!(second.sender_octet_count, 6);
+        assert_eq!(second.ntp_time, expected.to_system_time());
+        assert_eq!(stream.startup_audio_sr_count, 2);
+
+        // No recurring acceleration after exactly the first two reports.
+        let third_at = expected + Duration::from_secs(5);
+        assert_eq!(stream.sender_report_at(intervals), third_at);
+        assert!(!stream.need_sr(third_at - Duration::from_millis(1), intervals));
+        assert!(stream.need_sr(third_at, intervals));
+        let third = startup_sr_create(&mut stream, third_at, intervals).unwrap();
+        assert_eq!(third.rtp_time.numer(), 302_400);
+        assert_eq!(stream.startup_audio_sr_count, 2);
+        assert_eq!(
+            stream.sender_report_at(intervals),
+            third_at + Duration::from_secs(5)
+        );
+
+        stream.reset_ssrc(43.into(), None);
+        assert_eq!(stream.startup_audio_sr_count, 0);
+        assert_eq!(stream.sender_report_at(intervals), not_happening());
+        startup_sr_write(&mut stream, 111.into(), 0, 9600, third_at, third_at);
+        assert!(startup_sr_create(&mut stream, third_at, intervals).is_none());
+        startup_sr_poll_regular(&mut stream, third_at);
+        assert!(stream.need_sr(third_at, intervals));
+        let rejoin = startup_sr_create(&mut stream, third_at, intervals).unwrap();
+        assert_eq!(rejoin.ssrc, 43.into());
+        assert_eq!(rejoin.rtp_time.numer(), 9600);
+        assert_eq!(stream.startup_audio_sr_count, 1);
+    }
+
+    #[test]
+    fn startup_sender_reports_future_anchor_wrap_and_ssrc_reset() {
+        let intervals = startup_sr_intervals();
+        let now = Instant::now();
+        let mut stream = startup_sr_stream(MediaKind::Video);
+        let anchor = now + Duration::from_millis(200);
+        // Legitimate RTP timestamp zero, not a fabricated missing-time fallback.
+        startup_sr_write(&mut stream, 96.into(), 0, 0, anchor, now);
+        startup_sr_poll_regular(&mut stream, now);
+        assert_eq!(stream.sender_report_at(intervals), anchor);
+        assert!(!stream.need_sr(now, intervals));
+        assert!(startup_sr_create(&mut stream, now, intervals).is_none());
+        assert!(stream.need_sr(anchor, intervals));
+        let first = startup_sr_create(&mut stream, anchor, intervals).unwrap();
+        assert_eq!(first.rtp_time.numer(), 0);
+        assert_eq!(first.rtp_time.denom(), 90_000);
+        assert_eq!(first.sender_packet_count, 1);
+        assert_eq!(first.ntp_time, anchor.to_system_time());
+        assert_eq!(
+            stream.sender_report_at(intervals),
+            anchor + Duration::from_secs(1)
+        );
+        let second_at = anchor + Duration::from_secs(1);
+        assert!(stream.need_sr(second_at, intervals));
+        let second = startup_sr_create(&mut stream, second_at, intervals).unwrap();
+        assert_eq!(second.rtp_time.numer(), 90_000);
+
+        // A reused StreamTx cannot use its old clock/rate and queued anchor to
+        // create a report before the first regular poll of the new SSRC epoch.
+        stream.reset_ssrc(43.into(), None);
+        assert_eq!(stream.sender_report_at(intervals), not_happening());
+        startup_sr_write(
+            &mut stream,
+            96.into(),
+            0,
+            u32::MAX - 89_999,
+            second_at,
+            second_at,
+        );
+        assert!(startup_sr_create(&mut stream, second_at, intervals).is_none());
+        startup_sr_poll_regular(&mut stream, second_at);
+        assert!(stream.need_sr(second_at, intervals));
+        let reset_first = startup_sr_create(&mut stream, second_at, intervals).unwrap();
+        assert_eq!(reset_first.ssrc, 43.into());
+        assert_eq!(reset_first.sender_packet_count, 1);
+        assert_eq!(reset_first.rtp_time.numer() as u32, u32::MAX - 89_999);
+        let exact_anchor = reset_first.rtp_time;
+        assert_eq!(
+            StreamTx::serialized_rtp_time_at(
+                second_at + Duration::from_nanos(11_111),
+                exact_anchor,
+                second_at
+            )
+            .unwrap()
+            .numer(),
+            exact_anchor.numer()
+        );
+        assert_eq!(
+            StreamTx::serialized_rtp_time_at(
+                second_at + Duration::from_nanos(11_112),
+                exact_anchor,
+                second_at
+            )
+            .unwrap()
+            .numer(),
+            exact_anchor.numer() + 1
+        );
+        let wrapped_at = second_at + Duration::from_secs(1);
+        assert!(stream.need_sr(wrapped_at, intervals));
+        let wrapped = startup_sr_create(&mut stream, wrapped_at, intervals).unwrap();
+        assert_eq!(wrapped.rtp_time.numer() as u32, 0);
+        assert_eq!(wrapped.rtp_time.denom(), 90_000);
+        assert_eq!(wrapped.ntp_time, wrapped_at.to_system_time());
+    }
+
+    #[test]
+    fn startup_sender_reports_use_the_serialized_packets_own_clock() {
+        let intervals = startup_sr_intervals();
+        let now = Instant::now();
+        let mut stream = startup_sr_stream(MediaKind::Audio);
+        startup_sr_write(&mut stream, 111.into(), 0, 4800, now, now);
+        startup_sr_poll_regular(&mut stream, now);
+        let later = now + Duration::from_millis(20);
+        // PT 0 maps to the 8kHz PCMU clock. A queued PT change cannot replace
+        // the already serialized and valid 48kHz Opus anchor.
+        startup_sr_write(&mut stream, 0.into(), 1, 800, later, later);
+        assert!(stream.need_sr(later, intervals));
+        let first = startup_sr_create(&mut stream, later, intervals).unwrap();
+        assert_eq!(first.rtp_time.numer(), 5760);
+        assert_eq!(first.rtp_time.denom(), 48_000);
+        startup_sr_poll_regular(&mut stream, later);
+        let second_at = later + Duration::from_millis(1200);
+        assert!(stream.need_sr(second_at, intervals));
+        let second = startup_sr_create(&mut stream, second_at, intervals).unwrap();
+        assert_eq!(second.rtp_time.numer(), 10_400);
+        assert_eq!(second.rtp_time.denom(), 8_000);
+    }
+
+    #[test]
+    fn startup_sender_reports_ignore_unsent_and_dropped_same_pt_anchors() {
+        let intervals = startup_sr_intervals();
+        let now = Instant::now();
+        let mut stream = startup_sr_stream(MediaKind::Video);
+        // Queue distinct A and B before polling A. B has the same PT but a
+        // completely different RTP time/future wallclock. A's anchor must be
+        // taken from A, not from the latest write or B's queue timestamp.
+        let a_wallclock = now - Duration::from_millis(100);
+        startup_sr_write(&mut stream, 96.into(), 0, 9000, a_wallclock, now);
+        startup_sr_write(
+            &mut stream,
+            96.into(),
+            1,
+            123_456_789,
+            now + Duration::from_secs(10),
+            now,
+        );
+        startup_sr_poll_regular(&mut stream, now);
+        assert!(!stream.send_queue.is_empty());
+        assert!(stream.need_sr(now, intervals));
+        assert!(
+            stream.current_rtp_time(now).is_none(),
+            "legacy latest-write mapping still sees future B"
+        );
+        let first = startup_sr_create(&mut stream, now, intervals).unwrap();
+        assert_eq!(first.rtp_time.numer(), 18_000);
+        assert_eq!(first.sender_packet_count, 1);
+
+        // Drop B without serializing it. It must never become the SR anchor.
+        stream.reset_buffers();
+        let second_at = now + Duration::from_secs(1);
+        assert!(stream.need_sr(second_at, intervals));
+        let second = startup_sr_create(&mut stream, second_at, intervals).unwrap();
+        assert_eq!(second.rtp_time.numer(), 108_000);
+        assert_eq!(second.sender_packet_count, 1);
+
+        // The next regular packet C establishes its own mapping, even if D
+        // with the same PT was queued subsequently and is still waiting.
+        startup_sr_write(&mut stream, 96.into(), 2, 108_000, second_at, second_at);
+        startup_sr_write(&mut stream, 96.into(), 3, 999_999, second_at, second_at);
+        startup_sr_poll_regular(&mut stream, second_at);
+        let third_at = second_at + Duration::from_secs(1);
+        assert!(stream.need_sr(third_at, intervals));
+        let third = startup_sr_create(&mut stream, third_at, intervals).unwrap();
+        assert_eq!(third.rtp_time.numer(), 198_000);
+        assert_eq!(third.sender_packet_count, 2);
+
+        // A renegotiation can remove D's PT before its poll. Exercise the
+        // real failed-serialization/drop path, not only reset_buffers().
+        let mut buf = vec![];
+        assert!(
+            stream
+                .poll_packet(third_at, &ExtensionMap::standard(), None, &[], &mut buf)
+                .is_none()
+        );
+        assert!(stream.send_queue.is_empty());
+        assert_eq!(stream.regular_rtp_polls, 2);
+        let fourth_at = third_at + Duration::from_secs(1);
+        assert!(stream.need_sr(fourth_at, intervals));
+        let fourth = startup_sr_create(&mut stream, fourth_at, intervals).unwrap();
+        assert_eq!(fourth.rtp_time.numer(), 288_000);
+    }
+
+    #[test]
+    fn startup_sender_reports_padding_does_not_establish_media() {
+        let intervals = startup_sr_intervals();
+        let now = Instant::now();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut stream = StreamTx::new_probe(1200);
+        stream.set_probe_media("aud".into(), 111.into());
+        // Even if a timeout initialized kind, probe padding isn't regular RTP.
+        stream.kind = Some(MediaKind::Audio);
+        stream.cname = Some("startup-sr-test".into());
+        stream.generate_padding(240);
+        let mut buf = vec![];
+        let mut twcc = 0;
+        let packet = stream
+            .poll_packet(
+                now,
+                &ExtensionMap::standard(),
+                Some(&mut twcc),
+                codecs.params(),
+                &mut buf,
+            )
+            .unwrap();
+        assert!(packet.is_padding);
+        assert_eq!(stream.regular_rtp_polls, 0);
+        assert_eq!(stream.sender_report_at(intervals), not_happening());
+        assert!(startup_sr_create(&mut stream, now, intervals).is_none());
+    }
+
+    #[test]
+    fn startup_sender_reports_preserve_valid_mid_siblings_only() {
+        use crate::streams::{StreamTimeoutConfig, Streams};
+
+        let intervals = startup_sr_intervals();
+        let now = Instant::now();
+        let codecs = CodecConfig::new_with_defaults();
+        let mut streams = Streams::new(false, 1200, Duration::from_millis(1500));
+        for (ssrc, rid) in [(42_u32, "a"), (43, "b"), (44, "c")] {
+            let stream =
+                streams.declare_stream_tx(ssrc.into(), None, MidRid("sr".into(), Some(rid.into())));
+            stream.kind = Some(MediaKind::Video);
+            stream.cname = Some("startup-sr-test".into());
+            if ssrc != 44 {
+                startup_sr_write(stream, 96.into(), 0, 9000, now, now);
+                startup_sr_poll_regular(stream, now);
+            }
+            if ssrc == 43 {
+                // A valid sibling not due by its own timer is still co-reported.
+                let previous = startup_sr_create(stream, now, intervals).unwrap();
+                assert_eq!(previous.ssrc, 43.into());
+                assert!(!stream.need_sr(now, intervals));
+            }
+        }
+        let mut feedback = VecDeque::new();
+        // Kind and CNAME were deliberately initialized above, so no Media
+        // construction is needed to exercise the actual same-MID SR loop.
+        streams.handle_timeout(
+            now,
+            42.into(),
+            false,
+            &[],
+            StreamTimeoutConfig {
+                codecs: &codecs,
+                intervals,
+            },
+            &mut feedback,
+        );
+        let reports: Vec<_> = feedback
+            .into_iter()
+            .filter_map(|packet| {
+                if let Rtcp::SenderReport(report) = packet {
+                    Some(report.sender_info.ssrc)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(reports.len(), 2);
+        assert!(reports.contains(&42.into()));
+        assert!(reports.contains(&43.into()));
+        assert!(!reports.contains(&44.into()));
+    }
+
     #[test]
     fn sender_report_uses_supplied_intervals() {
         let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
@@ -1591,6 +2092,7 @@ mod test {
             stream.sender_report_at(RtcpReportIntervals {
                 audio: Duration::from_millis(750),
                 video: Duration::from_millis(500),
+                valid_startup_sender_reports: false,
             }),
             now + Duration::from_millis(750)
         );

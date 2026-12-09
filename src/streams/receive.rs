@@ -1310,6 +1310,7 @@ mod tests {
             stream.receiver_report_at(RtcpReportIntervals {
                 audio: Duration::from_millis(750),
                 video: Duration::from_millis(500),
+                valid_startup_sender_reports: true,
             }),
             now + Duration::from_millis(750)
         );

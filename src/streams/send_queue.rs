@@ -7,8 +7,15 @@ use crate::util::not_happening;
 use super::RtpPacket;
 
 #[derive(Debug)]
+struct QueuedPacket {
+    packet: RtpPacket,
+    // Wallclock corresponding to this packet's RTP time, not its queue time.
+    media_wallclock: Instant,
+}
+
+#[derive(Debug)]
 pub(crate) struct SendQueue {
-    queue: VecDeque<RtpPacket>,
+    queue: VecDeque<QueuedPacket>,
     total: TotalQueue,
     last_emitted: Option<Instant>,
 }
@@ -22,16 +29,20 @@ impl SendQueue {
         }
     }
 
-    pub fn push(&mut self, mut packet: RtpPacket) {
+    pub fn push(&mut self, mut packet: RtpPacket, media_wallclock: Instant) {
         // Every incoming packet must be timestamped withe a handle_timeout.
         // This sentinel value indicates it is needed.
         packet.timestamp = not_happening();
 
-        self.queue.push_back(packet);
+        self.queue.push_back(QueuedPacket {
+            packet,
+            media_wallclock,
+        });
     }
 
     pub fn handle_timeout(&mut self, now: Instant) {
-        for pkt in self.queue.iter_mut().rev() {
+        for queued in self.queue.iter_mut().rev() {
+            let pkt = &mut queued.packet;
             if pkt.timestamp != not_happening() {
                 // all enqueued packets are timestamped.
                 break;
@@ -47,12 +58,12 @@ impl SendQueue {
         // so checking the tail summarizes the entire queue's state.
         self.queue
             .back()
-            .map(|p| p.timestamp == not_happening())
+            .map(|p| p.packet.timestamp == not_happening())
             .unwrap_or_default()
     }
 
     pub fn peek(&mut self) -> Option<&mut RtpPacket> {
-        let peeked = self.queue.front_mut()?;
+        let peeked = &mut self.queue.front_mut()?.packet;
         if peeked.timestamp == not_happening() {
             None
         } else {
@@ -60,13 +71,16 @@ impl SendQueue {
         }
     }
 
-    pub fn pop(&mut self, now: Instant) -> Option<RtpPacket> {
+    pub fn pop(&mut self, now: Instant) -> Option<(RtpPacket, Instant)> {
         // Don't release packets without a timestamp.
         self.peek()?;
 
         // Unwrap is OK, because peek() above must have returned a value
         // for us to be here.
-        let packet = self.queue.pop_front().unwrap();
+        let QueuedPacket {
+            packet,
+            media_wallclock,
+        } = self.queue.pop_front().unwrap();
 
         // Must be timestamped
         assert!(packet.timestamp != not_happening());
@@ -75,7 +89,7 @@ impl SendQueue {
         self.total.decrease(now, packet.payload.len(), queue_time);
         self.last_emitted = Some(now);
 
-        Some(packet)
+        Some((packet, media_wallclock))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -83,7 +97,7 @@ impl SendQueue {
     }
 
     pub fn last(&self) -> Option<&RtpPacket> {
-        self.queue.back()
+        self.queue.back().map(|q| &q.packet)
     }
 
     pub(crate) fn snapshot(&mut self, now: Instant) -> QueueSnapshot {
@@ -98,8 +112,8 @@ impl SendQueue {
             first_unsent: self
                 .queue
                 .iter()
-                .find(|p| p.timestamp != not_happening())
-                .map(|p| p.timestamp),
+                .find(|p| p.packet.timestamp != not_happening())
+                .map(|p| p.packet.timestamp),
             priority: if self.total.unsent_count > 0 {
                 QueuePriority::Media
             } else {
@@ -212,16 +226,19 @@ mod test {
     fn peek_pop_no_timestamp() {
         let mut queue = SendQueue::new();
 
-        queue.push(RtpPacket {
-            seq_no: 0.into(),
-            time: MediaTime::from_90khz(10),
-            header: RtpHeader::default(),
-            payload: [].into(),
-            vp8_patch: None,
-            timestamp: Instant::now(),
-            last_sender_info: None,
-            nackable: true,
-        });
+        queue.push(
+            RtpPacket {
+                seq_no: 0.into(),
+                time: MediaTime::from_90khz(10),
+                header: RtpHeader::default(),
+                payload: [].into(),
+                vp8_patch: None,
+                timestamp: Instant::now(),
+                last_sender_info: None,
+                nackable: true,
+            },
+            Instant::now(),
+        );
 
         assert!(queue.peek().is_none());
         assert!(queue.pop(Instant::now()).is_none());
@@ -248,16 +265,20 @@ mod test {
 
         let start = Instant::now();
 
-        queue.push(RtpPacket {
-            seq_no: 0.into(),
-            time: MediaTime::from_90khz(10),
-            header: RtpHeader::default(),
-            payload: [42, 42].into(),
-            vp8_patch: None,
-            timestamp: start,
-            last_sender_info: None,
-            nackable: true,
-        });
+        let media_wallclock = start - Duration::from_secs(1);
+        queue.push(
+            RtpPacket {
+                seq_no: 0.into(),
+                time: MediaTime::from_90khz(10),
+                header: RtpHeader::default(),
+                payload: [42, 42].into(),
+                vp8_patch: None,
+                timestamp: start,
+                last_sender_info: None,
+                nackable: true,
+            },
+            media_wallclock,
+        );
 
         queue.handle_timeout(start);
 
@@ -278,7 +299,9 @@ mod test {
             }
         );
 
-        assert!(queue.pop(Instant::now()).is_some());
+        let (packet, popped_wallclock) = queue.pop(Instant::now()).unwrap();
+        assert_eq!(packet.timestamp, start);
+        assert_eq!(popped_wallclock, media_wallclock);
     }
 
     #[test]
@@ -286,39 +309,51 @@ mod test {
         let mut queue = SendQueue::new();
         let start = Instant::now();
 
-        queue.push(RtpPacket {
-            seq_no: 0.into(),
-            time: MediaTime::from_90khz(10),
-            header: RtpHeader::default(),
-            payload: [0; 10].into(),
-            vp8_patch: None,
-            timestamp: start,
-            last_sender_info: None,
-            nackable: true,
-        });
-        queue.push(RtpPacket {
-            seq_no: 1.into(),
-            time: MediaTime::from_90khz(20),
-            header: RtpHeader::default(),
-            payload: [1; 10].into(),
-            vp8_patch: None,
-            timestamp: start,
-            last_sender_info: None,
-            nackable: true,
-        });
-        queue.push(RtpPacket {
-            seq_no: 2.into(),
-            time: MediaTime::from_90khz(20),
-            header: RtpHeader::default(),
-            payload: [1; 10].into(),
-            vp8_patch: None,
-            timestamp: start,
-            last_sender_info: None,
-            nackable: true,
-        });
+        queue.push(
+            RtpPacket {
+                seq_no: 0.into(),
+                time: MediaTime::from_90khz(10),
+                header: RtpHeader::default(),
+                payload: [0; 10].into(),
+                vp8_patch: None,
+                timestamp: start,
+                last_sender_info: None,
+                nackable: true,
+            },
+            start,
+        );
+        queue.push(
+            RtpPacket {
+                seq_no: 1.into(),
+                time: MediaTime::from_90khz(20),
+                header: RtpHeader::default(),
+                payload: [1; 10].into(),
+                vp8_patch: None,
+                timestamp: start,
+                last_sender_info: None,
+                nackable: true,
+            },
+            start,
+        );
+        queue.push(
+            RtpPacket {
+                seq_no: 2.into(),
+                time: MediaTime::from_90khz(20),
+                header: RtpHeader::default(),
+                payload: [1; 10].into(),
+                vp8_patch: None,
+                timestamp: start,
+                last_sender_info: None,
+                nackable: true,
+            },
+            start,
+        );
 
         assert!(
-            queue.queue.iter().all(|q| q.timestamp == not_happening()),
+            queue
+                .queue
+                .iter()
+                .all(|q| q.packet.timestamp == not_happening()),
             "expect every new packet's timestamp to start with the sentinel value"
         );
         assert!(queue.need_timeout());
@@ -327,7 +362,10 @@ mod test {
         queue.handle_timeout(now);
 
         assert!(
-            queue.queue.iter().all(|q| q.timestamp != not_happening()),
+            queue
+                .queue
+                .iter()
+                .all(|q| q.packet.timestamp != not_happening()),
             "expect handle_timeout to have timestamped every packet"
         );
         assert!(!queue.need_timeout());
