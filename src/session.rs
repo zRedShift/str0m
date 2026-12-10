@@ -1081,6 +1081,11 @@ impl Session {
         let mut need_configure_pacer = false;
         let mut may_move_timeout = false;
         let mut invalidate_recovery = false;
+        let mut revoke_probe_headroom = false;
+        // Defer typed observations until every TWCC report in this compound
+        // has been considered. The usual single report needs no allocation.
+        let mut first_egress_report = None;
+        let mut more_egress_reports = Vec::new();
         let mut recovery_bps = None;
         let mut confirms_recovery = false;
         let remb_sender = (on_nominated_route
@@ -1131,9 +1136,22 @@ impl Session {
                 let mut acked_probe_clusters = Vec::new();
                 let mut independent_primary = None;
                 let candidate = {
-                    let changed = self
-                        .twcc_tx_register
-                        .apply_report_on_route(twcc, now, nominated);
+                    let changed = self.twcc_tx_register.apply_report_on_route(
+                        twcc,
+                        now,
+                        nominated,
+                        |record| {
+                            let fresh_current_send = egress_first.is_some_and(|seq| record.seq() >= seq)
+                                && now.checked_duration_since(record.local_send_time())
+                                    .is_some_and(|age| age < EGRESS_EVIDENCE_MAX_AGE);
+                            revoke_probe_headroom |= fresh_current_send
+                                && record.primary_video().is_none_or(|(mid, pt)| {
+                                    self.egress_budget.acknowledges_current_primary(PrimaryAck {
+                                        mid, pt, seq: record.seq(), sent_at: record.local_send_time(),
+                                    })
+                                });
+                        },
+                    );
                     changed.and_then(|records| {
                         let bwe = self.bwe.as_mut()?;
                         let mut primary = None;
@@ -1204,9 +1222,6 @@ impl Session {
                     // later nominated duplicate cannot repair a mixed-path train.
                     self.egress_probe_epochs
                         .retain(|(cluster, _)| !acked_probe_clusters.contains(cluster));
-                } else if let Some(primary) = independent_primary {
-                    self.egress_budget
-                        .remember_independent_primary(primary, now);
                 }
                 invalidate_recovery |= (fresh_loss || (fresh_ack && overusing))
                     && self.video_recovery_probe.is_some();
@@ -1258,15 +1273,24 @@ impl Session {
                             evidence,
                         })
                     });
-                    if nominated && current_primary_scope {
-                        self.egress_budget.observe(primary, now, decision);
+                    let egress_report = if nominated && current_primary_scope {
+                        Some((independent_primary, primary, decision))
                     } else if nominated
                         && decision
                             .as_ref()
                             .is_some_and(|d| d.evidence.is_congestion())
                     {
                         // Preserve revocation even if a retired PT prevents a new video observation.
-                        self.egress_budget.observe(None, now, decision);
+                        Some((None, None, decision))
+                    } else {
+                        None
+                    };
+                    if let Some(report) = egress_report {
+                        if first_egress_report.is_none() {
+                            first_egress_report = Some(report);
+                        } else {
+                            more_egress_reports.push(report);
+                        }
                     }
                 }
                 need_configure_pacer = true;
@@ -1326,6 +1350,21 @@ impl Session {
                 }
                 stream.handle_rtcp(now, fb, self.bounded_repair, repair_rtt);
             }
+        }
+
+        if revoke_probe_headroom {
+            self.egress_budget.clear_headroom();
+        }
+        for (independent_primary, primary, decision) in
+            first_egress_report.into_iter().chain(more_egress_reports)
+        {
+            if let Some(independent) = independent_primary {
+                self.egress_budget.remember_independent_primary(independent, now);
+            }
+            let decision = decision.filter(|d| {
+                !revoke_probe_headroom || d.evidence != crate::EgressEstimateEvidence::ProbeHeadroom
+            });
+            self.egress_budget.observe(primary, now, decision);
         }
 
         // Not in the above if due to lifetime issues, still okay because the method
@@ -3212,16 +3251,198 @@ mod tests {
         assert!(read(&local, Some(a)).is_some());
     }
 
+    fn session_with_stored_ordinary_headroom(
+        start: Instant,
+        proof_at: Instant,
+        config: &RtcConfig,
+    ) -> (Session, Mid, Pt, Pt, QualifiedVideoEgressBudget) {
+        let mut session = keyed_session_with_config(config);
+        let mid = Mid::from("v0");
+        let media = Media::from_direct_api(
+            mid,
+            0,
+            crate::media::MediaKind::Video,
+            session.exts.cloned_with_type(false),
+        );
+        let mut payloads = session.codec_config.params().iter().filter(|param| {
+            Session::probe_pt(&media, &session.codec_config, Some(param.pt())).is_some()
+        });
+        let selected = payloads.next().unwrap();
+        let pt = selected.pt();
+        let codec = selected.spec();
+        let retired_pt = payloads.find(|param| param.pt() != pt).unwrap().pt();
+        session.add_media(media);
+        session.mark_new_egress_route(start);
+
+        // Start with active typed headroom and no in-flight legacy recovery.
+        let seq = session.twcc.into();
+        session.twcc += 1;
+        session.egress_budget.record_primary_send(mid, pt, codec, seq);
+        let witness = PrimaryAck {
+            mid,
+            pt,
+            seq,
+            sent_at: proof_at - Duration::from_millis(10),
+        };
+        session.egress_budget.remember_independent_primary(witness, proof_at);
+        session.egress_budget.observe(
+            Some(witness),
+            proof_at,
+            Some(EgressDecision {
+                raw_bps: 1_400_000,
+                loss: 0.0,
+                evidence: crate::EgressEstimateEvidence::ProbeHeadroom,
+            }),
+        );
+        let stored = session
+            .current_video_egress_evidence(proof_at, start, mid, Some(pt))
+            .unwrap();
+        assert_eq!(stored.evidence, crate::EgressEstimateEvidence::ProbeHeadroom);
+        assert!(session.video_recovery_probe.is_none());
+        (session, mid, pt, retired_pt, stored)
+    }
+
+    #[test]
+    fn first_nominated_loss_survives_generic_ack_dedup() {
+        let start = Instant::now();
+        let proof_at = start + Duration::from_millis(150);
+        let seed = Bitrate::mbps(1);
+        let config = RtcConfig::default()
+            .enable_bwe(Some(seed))
+            .set_bounded_bwe_probing(true);
+
+        for earlier_ack_on_nominated_route in [false, true] {
+            let (mut session, mid, pt, _, stored) =
+                session_with_stored_ordinary_headroom(start, proof_at, &config);
+            let first = session.twcc;
+            for index in 0..3 {
+                let sent = start + Duration::from_millis(160 + 4 * index);
+                let seq = TwccPacketId::new(first + index).with_primary_video(mid, pt);
+                session.twcc_tx_register.register_seq(seq, sent, 1_200);
+            }
+            session.twcc += 3;
+
+            let mut receiver = TwccRecvRegister::new(8);
+            receiver.update_seq((first + 1).into(), start + Duration::from_millis(180));
+            let earlier_ack = receiver.build_report(80).unwrap();
+            test_rtcp(
+                &mut session,
+                start + Duration::from_millis(200),
+                &[&earlier_ack],
+                earlier_ack_on_nominated_route,
+            );
+
+            let mut receiver = TwccRecvRegister::new(8);
+            receiver.update_seq(first.into(), start + Duration::from_millis(180));
+            receiver.update_seq((first + 2).into(), start + Duration::from_millis(188));
+            let missing = receiver.build_report(80).unwrap();
+            assert_eq!(missing.status_count, 3);
+            let feedback_at = start + Duration::from_millis(220);
+            test_rtcp(&mut session, feedback_at, &[&missing], true);
+
+            assert_eq!(
+                session.twcc_tx_register.loss(Duration::from_secs(2), feedback_at),
+                Some(0.0),
+                "the generic ACK is still irreversible",
+            );
+            let route_loss = if earlier_ack_on_nominated_route { 0.0 } else { 1.0 / 3.0 };
+            assert_eq!(
+                Session::recent_route_egress_loss(
+                    &session.twcc_tx_register,
+                    session.egress_first_twcc,
+                    feedback_at,
+                ),
+                Some(route_loss),
+            );
+            assert_eq!(
+                session.current_video_egress_evidence(feedback_at, start, mid, Some(pt)),
+                earlier_ack_on_nominated_route.then_some(stored),
+                "earlier ACK nominated={earlier_ack_on_nominated_route}",
+            );
+
+            if earlier_ack_on_nominated_route {
+                let repeated_at = feedback_at + Duration::from_millis(10);
+                test_rtcp(&mut session, repeated_at, &[&missing], true);
+                assert_eq!(
+                    session.current_video_egress_evidence(repeated_at, start, mid, Some(pt)),
+                    Some(stored),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_scoped_twcc_loss_revokes_stored_ordinary_headroom_without_cut() {
+        let start = Instant::now();
+        let feedback_at = start + Duration::from_secs(3);
+        let proof_at = feedback_at - Duration::from_millis(80);
+        let seed = Bitrate::mbps(1);
+        let config = RtcConfig::default()
+            .enable_bwe(Some(seed))
+            .set_bounded_bwe_probing(true);
+
+        for (name, nominated, retired, stale, revokes) in [
+            ("fresh loss", true, false, false, true),
+            ("off-route loss", false, false, false, false),
+            ("retired PT loss", true, true, false, false),
+            ("stale loss", true, false, true, false),
+        ] {
+            let (mut session, mid, pt, retired_pt, stored) =
+                session_with_stored_ordinary_headroom(start, proof_at, &config);
+
+            let packet_pt = if retired { retired_pt } else { pt };
+            let first_send = if stale {
+                start + Duration::from_millis(10)
+            } else {
+                feedback_at - Duration::from_millis(550)
+            };
+            let mut receiver = TwccRecvRegister::new(32);
+            // A short ACK/loss/ACK report inside the initial 500 ms
+            // acknowledged-rate window cannot supply a binding cut.
+            for index in 0..3 {
+                let seq = session.twcc;
+                session.twcc += 1;
+                let sent = first_send + Duration::from_millis(6 * index);
+                session.twcc_tx_register.register_seq(
+                    TwccPacketId::new(seq).with_primary_video(mid, packet_pt),
+                    sent,
+                    1_200,
+                );
+                if index != 1 {
+                    receiver.update_seq(
+                        seq.into(),
+                        first_send + Duration::from_millis(20 + 20 * index),
+                    );
+                }
+            }
+            let report = receiver.build_report(100).unwrap();
+            assert_eq!(report.status_count, 3);
+            test_rtcp(&mut session, feedback_at, &[&report], nominated);
+
+            let bwe = session.bwe.as_ref().unwrap();
+            assert!(!bwe.is_overusing(), "{name}");
+            assert_eq!(bwe.last_estimate(), Some(seed), "{name}");
+            assert!(session.egress_measurement.is_none(), "{name}");
+            assert_eq!(
+                session.current_video_egress_evidence(feedback_at, start, mid, Some(pt)),
+                (!revokes).then_some(stored),
+                "{name}",
+            );
+        }
+    }
+
     #[test]
     fn active_ordinary_probe_headroom_requires_current_nomination_and_independent_payload() {
         use crate::bwe_::{ProbeClusterConfig, ProbeKind};
         let start = Instant::now();
         let seed = Bitrate::mbps(1);
-        for (retired_cluster, nominated_partial, independent_ack) in [
-            (false, true, true),
-            (true, true, true),
-            (false, false, true),
-            (false, true, false),
+        for (retired_cluster, nominated_partial, independent_ack, loss_first) in [
+            (false, true, true, None),
+            (true, true, true, None),
+            (false, false, true, None),
+            (false, true, false, None),
+            (false, true, true, Some(false)),
+            (false, true, true, Some(true)),
         ] {
             let config = RtcConfig::default()
                 .enable_bwe(Some(seed))
@@ -3336,22 +3557,40 @@ mod tests {
             let last = new_primary(&mut session, pt, Some(cluster), sent);
             receiver.update_seq(last.into(), sent + Duration::from_millis(20));
             let feedback = start + Duration::from_millis(180);
-            test_rtcp(
-                &mut session,
-                feedback,
-                &[&receiver.build_report(80).unwrap()],
-                true,
-            );
+            let terminal = receiver.build_report(80).unwrap();
+            if let Some(loss_first) = loss_first {
+                for index in 0..3 {
+                    let sent = start + Duration::from_millis(120 + 4 * index);
+                    let seq = new_primary(&mut session, pt, None, sent);
+                    if index != 1 {
+                        receiver.update_seq(seq.into(), sent + Duration::from_millis(20));
+                    }
+                }
+                let loss = receiver.build_report(80).unwrap();
+                assert_eq!(loss.status_count, 3);
+                let compound: [&dyn RtcpPacket; 2] = if loss_first {
+                    [&loss, &terminal]
+                } else {
+                    [&terminal, &loss]
+                };
+                test_rtcp(&mut session, feedback, &compound, true);
+            } else {
+                test_rtcp(&mut session, feedback, &[&terminal], true);
+            }
             let bwe = session.bwe.as_ref().unwrap();
-            assert!(bwe.last_estimate().unwrap() > seed);
-            assert_eq!(bwe.ordinary_feedback_cluster(), Some(cluster));
+            if loss_first != Some(true) {
+                assert!(bwe.last_estimate().unwrap() > seed);
+            }
+            if loss_first.is_none() {
+                assert_eq!(bwe.ordinary_feedback_cluster(), Some(cluster));
+            }
             let proof = session.current_video_egress_evidence(feedback, start, mid, Some(pt));
             let headroom =
                 proof.is_some_and(|p| p.evidence == crate::EgressEstimateEvidence::ProbeHeadroom);
             assert_eq!(
                 headroom,
-                !retired_cluster && nominated_partial && independent_ack,
-                "retired={retired_cluster}, nominated={nominated_partial}, independent={independent_ack}"
+                !retired_cluster && nominated_partial && independent_ack && loss_first.is_none(),
+                "retired={retired_cluster}, nominated={nominated_partial}, independent={independent_ack}, loss_first={loss_first:?}"
             );
             assert!(
                 session

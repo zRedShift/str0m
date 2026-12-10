@@ -1220,7 +1220,7 @@ impl TwccSendRegister {
         twcc: Twcc,
         now: Instant,
     ) -> Option<impl Iterator<Item = &TwccSendRecord>> {
-        self.apply_report_on_route(twcc, now, false)
+        self.apply_report_on_route(twcc, now, false, |_| {})
     }
 
     pub(crate) fn apply_report_on_route(
@@ -1228,6 +1228,7 @@ impl TwccSendRegister {
         twcc: Twcc,
         now: Instant,
         observe_route: bool,
+        mut on_new_nominated_loss: impl FnMut(&TwccSendRecord),
     ) -> Option<impl Iterator<Item = &TwccSendRecord>> {
         if self.time_zero.is_none() {
             self.time_zero = Some(now);
@@ -1260,6 +1261,7 @@ impl TwccSendRegister {
             remote_recv_time: Option<Instant>,
             apply_report_counter: u64,
             observe_route: bool,
+            on_new_nominated_loss: &mut impl FnMut(&TwccSendRecord),
         ) -> bool {
             if r.seq() != seq {
                 return false;
@@ -1270,6 +1272,11 @@ impl TwccSendRegister {
                     .egress_report
                     .is_some_and(|(_, acknowledged)| acknowledged)
             {
+                if r.egress_report.is_none() && remote_recv_time.is_none() {
+                    // A generic ACK can suppress this record from the returned
+                    // iterator. The nomination's first missing status still counts.
+                    on_new_nominated_loss(r);
+                }
                 r.egress_report = Some((now, remote_recv_time.is_some()));
             }
             let apply_report_counter = if let Some(rr) = r.recv_report {
@@ -1304,6 +1311,7 @@ impl TwccSendRegister {
             first_instant,
             apply_report_counter,
             observe_route,
+            &mut on_new_nominated_loss,
         ) {
             problematic_seq = Some((first_record.seq(), first_seq_no));
         }
@@ -1321,6 +1329,7 @@ impl TwccSendRegister {
                 instant,
                 apply_report_counter,
                 observe_route,
+                &mut on_new_nominated_loss,
             ) {
                 problematic_seq = Some((record.seq(), seq));
             }
@@ -2368,7 +2377,7 @@ mod test {
         assert_eq!(generic.count(), 1);
         assert_eq!(register.recent_egress_loss(0.into(), start, start), None);
         let current = register
-            .apply_report_on_route(received(1, 1), start, true)
+            .apply_report_on_route(received(1, 1), start, true, |_| {})
             .unwrap();
         assert_eq!(
             current
@@ -2384,7 +2393,7 @@ mod test {
 
         let later = start + Duration::from_millis(10);
         let repeated = register
-            .apply_report_on_route(received(1, 1), later, true)
+            .apply_report_on_route(received(1, 1), later, true, |_| {})
             .unwrap();
         assert_eq!(repeated.count(), 0);
         assert_eq!(register.queue[1].egress_report, Some((start, true)));
