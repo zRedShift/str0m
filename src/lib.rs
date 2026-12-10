@@ -854,6 +854,7 @@ mod poll;
 use crate::poll::Readiness;
 
 mod egress_budget;
+pub use egress_budget::PacketKind as RtpEgressKind;
 pub use egress_budget::{EgressEstimateEvidence, QualifiedVideoEgressBudget, VideoEgressBudget};
 
 mod session;
@@ -1116,6 +1117,27 @@ pub enum Output {
 
     /// Some event such as media data arriving from the remote peer or connection events.
     Event(Event),
+}
+
+/// Identity of the RTP packet returned with a transmit on the current ICE nomination.
+///
+/// This records an output from the library. The caller must check socket
+/// acceptance before counting the packet as sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RtpEgressTag {
+    /// Egress route epoch on this RTC instance.
+    pub route_epoch: u64,
+    /// Media section associated with the packet.
+    pub mid: Mid,
+    /// Original media, repair or padding.
+    pub kind: RtpEgressKind,
+    /// Extended TWCC sequence, if the media section negotiated TWCC.
+    pub transport_sequence: Option<u64>,
+    /// Probe cluster, independent of whether the packet contains media.
+    pub probe_cluster: Option<u64>,
+    /// RTP payload bytes before SRTP protection.
+    pub payload_bytes: usize,
 }
 
 pub use crate::pacer::PacerReason;
@@ -1615,10 +1637,28 @@ impl Rtc {
     ///
     /// See [`Rtc`] instance documentation for how this is expected to be used in a loop.
     pub fn poll_output(&mut self) -> Result<Output, RtcError> {
+        self.poll_output_inner(None)
+    }
+
+    /// Poll as with [`Self::poll_output`], carrying RTP identity alongside the
+    /// exact transmit when it belongs to the current nomination.
+    /// ICE, DTLS, RTCP and non-transmit outputs carry no tag.
+    pub fn poll_output_with_rtp_egress(
+        &mut self,
+    ) -> Result<(Output, Option<RtpEgressTag>), RtcError> {
+        let mut egress = None;
+        let output = self.poll_output_inner(Some(&mut egress))?;
+        Ok((output, egress))
+    }
+
+    fn poll_output_inner(
+        &mut self,
+        mut egress: Option<&mut Option<RtpEgressTag>>,
+    ) -> Result<Output, RtcError> {
         // SCTP packets fed into DTLS require another pass. Loop here so a large
         // batch does not grow the stack with one recursive call per packet.
         let o = loop {
-            if let Some(o) = self.do_poll_output()? {
+            if let Some(o) = self.do_poll_output(egress.as_deref_mut())? {
                 break o;
             }
         };
@@ -1655,7 +1695,10 @@ impl Rtc {
     }
 
     // Returns None when polling must restart after handling an SCTP packet.
-    fn do_poll_output(&mut self) -> Result<Option<Output>, RtcError> {
+    fn do_poll_output(
+        &mut self,
+        egress: Option<&mut Option<RtpEgressTag>>,
+    ) -> Result<Option<Output>, RtcError> {
         if self.state == RtcState::Closed {
             self.last_timeout_reason = Reason::NotHappening;
             return Ok(Some(Output::Timeout(not_happening())));
@@ -1948,16 +1991,19 @@ impl Rtc {
         if let Some(send) = &self.send_addr {
             // These can only be sent after we got an ICE connection.
             let datagram = None
-                .or_else(|| self.dtls.poll_packet())
+                .or_else(|| self.dtls.poll_packet().map(|data| (data, None)))
                 .or_else(|| self.session.poll_datagram(self.last_now));
 
-            if let Some(contents) = datagram {
+            if let Some((contents, tag)) = datagram {
                 let t = net::Transmit {
                     proto: send.proto,
                     source: send.source,
                     destination: send.destination,
                     contents,
                 };
+                if let Some(egress) = egress {
+                    *egress = tag.filter(|tag| Some(tag.route_epoch) == self.egress_route_epoch());
+                }
                 return Ok(Some(Output::Transmit(t)));
             }
         } else {

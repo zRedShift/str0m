@@ -45,7 +45,7 @@ use crate::stats::StatsSnapshot;
 use crate::streams::{RtpPacket, StreamTimeoutConfig, Streams};
 use crate::util::{Soonest, SystemTimeExt, already_happened, not_happening};
 use crate::{Reason, net};
-use crate::{RtcConfig, RtcError};
+use crate::{RtcConfig, RtcError, RtpEgressTag};
 
 /// Minimum interval between NACK polls. Per-packet retries also wait for RTT.
 /// Keep this high enough to avoid additional problems in very bad network conditions.
@@ -1526,20 +1526,23 @@ impl Session {
         self.srtp_rx.is_some() && self.srtp_tx.is_some()
     }
 
-    pub fn poll_datagram(&mut self, now: Instant) -> Option<net::DatagramSend> {
+    pub fn poll_datagram(
+        &mut self,
+        now: Instant,
+    ) -> Option<(net::DatagramSend, Option<RtpEgressTag>)> {
         // Time must have progressed forward from start value.
         if now == already_happened() {
             return None;
         }
 
+        let feedback = self.poll_feedback().map(|data| (data, None));
         let x = if self.rtp_closing {
-            self.poll_feedback()
+            feedback
         } else {
-            None.or_else(|| self.poll_feedback())
-                .or_else(|| self.poll_packet(now))
+            feedback.or_else(|| self.poll_packet(now))
         };
 
-        if let Some(x) = &x {
+        if let Some((x, _)) = &x {
             // In RTP mode we trust the API user feeds the RTP packet sizes they
             // need for the MTU they are targeting. This warning is only for when
             // str0m does the RTP packetization.
@@ -1614,7 +1617,7 @@ impl Session {
         Some(protected.into())
     }
 
-    fn poll_packet(&mut self, now: Instant) -> Option<DatagramSend> {
+    fn poll_packet(&mut self, now: Instant) -> Option<(DatagramSend, Option<RtpEgressTag>)> {
         let srtp_tx = self.srtp_tx.as_mut()?;
 
         // Figure out which, if any, queue to poll
@@ -1669,16 +1672,17 @@ impl Session {
 
         let protected = srtp_tx.protect_rtp(buf, &header, *seq_no);
 
+        let mid = media.mid();
+        let kind = if is_padding || header.ssrc.is_probe() {
+            PacketKind::Padding
+        } else if header.ssrc != stream.ssrc() {
+            PacketKind::Rtx
+        } else if media.kind().is_audio() {
+            PacketKind::Audio
+        } else {
+            PacketKind::Video(mid)
+        };
         if twcc_enabled {
-            let kind = if is_padding || header.ssrc.is_probe() {
-                PacketKind::Padding
-            } else if header.ssrc != stream.ssrc() {
-                PacketKind::Rtx
-            } else if media.kind().is_audio() {
-                PacketKind::Audio
-            } else {
-                PacketKind::Video(media.mid())
-            };
             let mut packet_id = if let Some(cluster) = cluster_id {
                 TwccPacketId::with_cluster(twcc_seq, cluster)
             } else {
@@ -1708,7 +1712,15 @@ impl Session {
             self.media_bytes_tx += payload_size as u64;
         }
 
-        Some(protected.into())
+        let tag = self.egress_route_epoch().map(|route_epoch| RtpEgressTag {
+            route_epoch,
+            mid,
+            kind,
+            transport_sequence: twcc_enabled.then_some(twcc_seq),
+            probe_cluster: cluster_id.map(|cluster| *cluster),
+            payload_bytes: payload_size,
+        });
+        Some((protected.into(), tag))
     }
 
     pub fn poll_timeout(&mut self) -> (Option<Instant>, Reason) {
@@ -4652,6 +4664,54 @@ mod tests {
                 assert_eq!(effective(&session), before, "{case:?}");
             }
         }
+    }
+
+    #[test]
+    fn rtp_egress_metadata_keeps_the_extended_sequence_across_wire_wrap() {
+        use crate::rtp::RtpWrite;
+
+        let now = Instant::now();
+        let mut session = keyed_session();
+        let mid = Mid::from("vid");
+        let ssrc = 42.into();
+        let mut extensions = ExtensionMap::empty();
+        extensions.set(3, Extension::TransportSequenceNumber);
+        let media = Media::from_direct_api(mid, 0, crate::media::MediaKind::Video, extensions);
+        let pt = Session::probe_pt(&media, &session.codec_config, None).unwrap();
+        session.add_media(media);
+        session.streams.declare_stream_tx(ssrc, None, MidRid(mid, None));
+        session.twcc = u64::from(u16::MAX);
+        session.start_egress_observation(now);
+        let epoch = session.egress_route_epoch().unwrap();
+
+        for index in 0..2u64 {
+            let sent = now + Duration::from_millis(index * 20);
+            let media = &session.medias[0];
+            let codecs = &session.codec_config;
+            let stream = session.streams.stream_tx(&ssrc).unwrap();
+            stream.write_rtp(RtpWrite::new(
+                pt,
+                (index + 1).into(),
+                (index * 1_800) as u32,
+                sent,
+                vec![1; 20],
+            ));
+            stream.handle_timeout(sent, || (media, codecs));
+            session.update_queue_state(sent, None);
+            let (packet, tag) = session.poll_packet(sent).unwrap();
+            assert!(packet.len() > 20);
+            let tag = tag.unwrap();
+            assert_eq!(tag.route_epoch, epoch);
+            assert_eq!(tag.kind, PacketKind::Video(mid));
+            assert_eq!(tag.transport_sequence, Some(u64::from(u16::MAX) + index));
+            let header = RtpHeader::parse(&packet, session.medias[0].remote_extmap()).unwrap();
+            assert_eq!(header.ext_vals.transport_cc, Some(u16::MAX.wrapping_add(index as u16)));
+            assert_eq!(tag.payload_bytes, 20);
+            assert_eq!(tag.probe_cluster, None);
+        }
+        session.close_rtp();
+        let (_, tag) = session.poll_datagram(now + Duration::from_millis(40)).unwrap();
+        assert!(tag.is_none(), "RTCP must not be credited as RTP");
     }
 
     #[test]
