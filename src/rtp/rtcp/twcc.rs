@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::{FeedbackMessageType, RtcpHeader, RtcpPacket, extend_u16};
 use super::{RtcpType, Ssrc, TransportType};
 
-use crate::rtp_::{TwccClusterId, TwccSeq};
+use crate::rtp_::{Mid, Pt, TwccClusterId, TwccSeq};
 
 /// Transport Wide Congestion Control.
 ///
@@ -1048,6 +1048,7 @@ pub struct TwccPacketId {
     seq: TwccSeq,
     /// Probe cluster this packet belongs to, if any
     cluster: Option<TwccClusterId>,
+    primary_video: Option<(Mid, Pt)>,
 }
 
 impl TwccPacketId {
@@ -1056,6 +1057,7 @@ impl TwccPacketId {
         Self {
             seq: seq.into(),
             cluster: None,
+            primary_video: None,
         }
     }
 
@@ -1064,7 +1066,13 @@ impl TwccPacketId {
         Self {
             seq: seq.into(),
             cluster: Some(cluster.into()),
+            primary_video: None,
         }
+    }
+
+    pub(crate) fn with_primary_video(mut self, mid: Mid, pt: Pt) -> Self {
+        self.primary_video = Some((mid, pt));
+        self
     }
 
     /// Get the TWCC sequence number.
@@ -1091,9 +1099,15 @@ pub struct TwccSendRecord {
     size: u16,
 
     recv_report: Option<TwccRecvReport>,
+    // Receipt on the installed nomination. Generic TWCC can still use other routes.
+    egress_report: Option<(Instant, bool)>,
 }
 
 impl TwccSendRecord {
+    pub(crate) fn primary_video(&self) -> Option<(Mid, Pt)> {
+        self.packet_id.primary_video
+    }
+
     /// The twcc sequence number of the packet we sent.
     pub fn seq(&self) -> TwccSeq {
         self.packet_id.seq()
@@ -1152,6 +1166,7 @@ impl TwccSendRecord {
                 remote_recv_time,
                 apply_report_counter: 0,
             }),
+            egress_report: None,
         }
     }
 }
@@ -1189,6 +1204,7 @@ impl TwccSendRegister {
             size: size as u16,
             // The recv report, derived from TWCC feedback later.
             recv_report: None,
+            egress_report: None,
         });
         while self.queue.len() > self.keep {
             self.queue.pop_front();
@@ -1203,6 +1219,15 @@ impl TwccSendRegister {
         &mut self,
         twcc: Twcc,
         now: Instant,
+    ) -> Option<impl Iterator<Item = &TwccSendRecord>> {
+        self.apply_report_on_route(twcc, now, false)
+    }
+
+    pub(crate) fn apply_report_on_route(
+        &mut self,
+        twcc: Twcc,
+        now: Instant,
+        observe_route: bool,
     ) -> Option<impl Iterator<Item = &TwccSendRecord>> {
         if self.time_zero.is_none() {
             self.time_zero = Some(now);
@@ -1234,11 +1259,19 @@ impl TwccSendRegister {
             seq: TwccSeq,
             remote_recv_time: Option<Instant>,
             apply_report_counter: u64,
+            observe_route: bool,
         ) -> bool {
             if r.seq() != seq {
                 return false;
             }
 
+            if observe_route
+                && !r
+                    .egress_report
+                    .is_some_and(|(_, acknowledged)| acknowledged)
+            {
+                r.egress_report = Some((now, remote_recv_time.is_some()));
+            }
             let apply_report_counter = if let Some(rr) = r.recv_report {
                 // This packed was already acked and handled before so carry
                 // over previous apply_report_counter, so it won't be included
@@ -1270,6 +1303,7 @@ impl TwccSendRegister {
             first_seq_no,
             first_instant,
             apply_report_counter,
+            observe_route,
         ) {
             problematic_seq = Some((first_record.seq(), first_seq_no));
         }
@@ -1280,7 +1314,14 @@ impl TwccSendRegister {
                 break;
             }
 
-            if !update(now, record, seq, instant, apply_report_counter) {
+            if !update(
+                now,
+                record,
+                seq,
+                instant,
+                apply_report_counter,
+                observe_route,
+            ) {
                 problematic_seq = Some((record.seq(), seq));
             }
             last_seq_no = seq;
@@ -1349,6 +1390,28 @@ impl TwccSendRegister {
         }
 
         Some((lost as f32) / (total as f32))
+    }
+
+    pub(crate) fn recent_egress_loss(
+        &self,
+        route_start: TwccSeq,
+        first_send: Instant,
+        now: Instant,
+    ) -> Option<f32> {
+        let (received, lost) = self
+            .queue
+            .iter()
+            .rev()
+            .take_while(|r| r.seq() >= route_start && r.local_send_time() >= first_send)
+            .filter_map(|r| r.egress_report.filter(|(at, _)| *at <= now))
+            .fold((0_u32, 0_u32), |(received, lost), (_, acknowledged)| {
+                if acknowledged {
+                    (received + 1, lost)
+                } else {
+                    (received, lost + 1)
+                }
+            });
+        (received > 0).then(|| lost as f32 / (received + lost) as f32)
     }
 
     /// Calculate the RTT for the most recently reported packet.
@@ -2264,6 +2327,44 @@ mod test {
 
         // The queue starts at 25: nothing left to apply 0..8 to.
         assert!(reg.apply_report(received(0, 8), now).is_none());
+    }
+
+    #[test]
+    fn passive_egress_loss_excludes_generic_receipts_and_prior_epoch() {
+        let start = Instant::now();
+        let mut register = TwccSendRegister::new(8);
+        let mid = Mid::from("v0");
+        register.register_seq(TwccPacketId::new(0u64), start, 800);
+        register.register_seq(
+            TwccPacketId::new(1u64).with_primary_video(mid, 96.into()),
+            start,
+            800,
+        );
+
+        let generic = register.apply_report(received(0, 1), start).unwrap();
+        assert_eq!(generic.count(), 1);
+        assert_eq!(register.recent_egress_loss(0.into(), start, start), None);
+        let current = register
+            .apply_report_on_route(received(1, 1), start, true)
+            .unwrap();
+        assert_eq!(
+            current
+                .map(TwccSendRecord::primary_video)
+                .collect::<Vec<_>>(),
+            vec![Some((mid, 96.into()))]
+        );
+        assert_eq!(
+            register.recent_egress_loss(1.into(), start, start),
+            Some(0.0)
+        );
+        assert_eq!(register.recent_egress_loss(2.into(), start, start), None);
+
+        let later = start + Duration::from_millis(10);
+        let repeated = register
+            .apply_report_on_route(received(1, 1), later, true)
+            .unwrap();
+        assert_eq!(repeated.count(), 0);
+        assert_eq!(register.queue[1].egress_report, Some((start, true)));
     }
 
     #[test]

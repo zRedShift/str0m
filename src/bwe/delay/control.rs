@@ -53,15 +53,16 @@ impl DelayController {
         }
     }
 
-    /// Record a packet from a TWCC report.
+    /// Process TWCC and report whether new delay variation supported overuse.
     pub fn update(
         &mut self,
         acked: &[AckedPacket],
         acked_bitrate: Option<Bitrate>,
         probe_bitrate: Option<Bitrate>,
         now: Instant,
-    ) -> Option<Bitrate> {
+    ) -> (Option<Bitrate>, bool) {
         let mut max_rtt = None;
+        let mut observed_delay = false;
 
         for acked_packet in acked {
             max_rtt = max_rtt.max(Some(acked_packet.rtt()));
@@ -69,6 +70,7 @@ impl DelayController {
                 .arrival_group_accumulator
                 .accumulate_packet(acked_packet)
             {
+                observed_delay = true;
                 log_delay_variation!(delay_variation.arrival_delta);
 
                 // Got a new delay variation, add it to the trendline.
@@ -102,7 +104,10 @@ impl DelayController {
         );
         self.last_twcc_report = now;
 
-        self.last_estimate
+        (
+            self.last_estimate,
+            observed_delay && new_hypothesis == BandwidthUsage::Overuse,
+        )
     }
 
     pub fn poll_timeout(&self) -> Instant {

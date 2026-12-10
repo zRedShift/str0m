@@ -10,8 +10,11 @@ use crate::config::KeyingMaterial;
 use crate::config_mod::RtcpReportIntervals;
 use crate::crypto::CryptoProvider;
 use crate::crypto::dtls::SrtpProfile;
-use crate::format::CodecConfig;
-use crate::format::PayloadParams;
+use crate::egress_budget::{
+    EgressBudget, EgressDecision, MAX_AGE as EGRESS_MAX_AGE, PacketKind, PrimaryAck,
+    QualifiedVideoEgressBudget,
+};
+use crate::format::{CodecConfig, CodecSpec, PayloadParams};
 use crate::format::Vp9PacketizerMode;
 use crate::io::DatagramSend;
 use crate::media::AppSpecificFeedback;
@@ -36,7 +39,8 @@ use crate::rtp_::{Bitrate, DataSize, ExtensionMap, Goodbye, Mid, ReportList, Rtc
 use crate::rtp_::{Dlrr, DlrrItem, ExtendedReport, ReportBlock};
 use crate::rtp_::{RtpHeader, SessionId, TwccPacketId, extend_u16};
 use crate::rtp_::{SrtpContext, Ssrc};
-use crate::rtp_::{TwccRecvRegister, TwccSendRegister};
+use crate::rtp_::{TwccRecvRegister, TwccSendRegister, TwccSeq};
+use crate::sdp::{MediaType, Sdp};
 use crate::stats::StatsSnapshot;
 use crate::streams::{RtpPacket, StreamTimeoutConfig, Streams};
 use crate::util::{Soonest, SystemTimeExt, already_happened, not_happening};
@@ -102,6 +106,9 @@ pub(crate) struct Session {
     bounded_repair: bool,
     repair_route: Option<(crate::rtp_::TwccSeq, Instant)>,
     repair_rtt: Option<(Instant, Duration)>,
+    egress_first_twcc: Option<TwccSeq>,
+    egress_budget: EgressBudget,
+    egress_measurement: Option<(Instant, Bitrate)>,
     twcc_rx_register: TwccRecvRegister,
     twcc_tx_register: TwccSendRegister,
     max_rx_seq_lookup: HashMap<Ssrc, SeqNoWindow>,
@@ -259,6 +266,9 @@ impl Session {
                 .is_some_and(|bwe| bwe.bounded_probing),
             repair_route: None,
             repair_rtt: None,
+            egress_first_twcc: None,
+            egress_budget: EgressBudget::new(),
+            egress_measurement: None,
             twcc_rx_register: TwccRecvRegister::new(100),
             twcc_tx_register: TwccSendRegister::new(1000),
             max_rx_seq_lookup: HashMap::new(),
@@ -1027,24 +1037,81 @@ impl Session {
 
             if let RtcpFb::Twcc(twcc) = fb {
                 trace!("Handle TWCC: {:?}", twcc);
-                let maybe_records = self.twcc_tx_register.apply_report(twcc, now);
-
-                if let (Some(records), Some(bwe)) = (maybe_records, &mut self.bwe) {
-                    let mut report_rtt = None;
-                    let first = self.repair_route.map(|(first, _)| first);
-                    bwe.update(
-                        records.inspect(|record| {
-                            if first.is_some_and(|seq| record.seq() >= seq)
-                                && record.remote_recv_time().is_some()
-                                && let Some(rtt) = record.rtt()
-                            {
-                                report_rtt = Some(report_rtt.map_or(rtt, |min: Duration| min.min(rtt)));
-                            }
-                        }),
+                let egress_first = self.egress_first_twcc.filter(|_| on_nominated_route);
+                let observation = {
+                    let records = self.twcc_tx_register.apply_report_on_route(
+                        twcc,
                         now,
+                        egress_first.is_some(),
                     );
-                    if let Some(rtt) = report_rtt {
-                        self.repair_rtt = Some((now, rtt));
+                    records.and_then(|records| {
+                        let bwe = self.bwe.as_mut()?;
+                        let mut report_rtt = None;
+                        let first = self.repair_route.map(|(first, _)| first);
+                        let mut primary = None;
+                        let mut current_feedback = egress_first.is_some();
+                        let mut current_primary_scope = true;
+                        let evidence = bwe.update(
+                            records.inspect(|record| {
+                                if first.is_some_and(|seq| record.seq() >= seq)
+                                    && record.remote_recv_time().is_some()
+                                    && let Some(rtt) = record.rtt()
+                                {
+                                    report_rtt =
+                                        Some(report_rtt.map_or(rtt, |min: Duration| min.min(rtt)));
+                                }
+                                current_feedback &= egress_first
+                                    .is_some_and(|seq| record.seq() >= seq)
+                                    && now
+                                        .checked_duration_since(record.local_send_time())
+                                        .is_some_and(|age| age < EGRESS_MAX_AGE);
+                                if current_feedback && let Some((mid, pt)) = record.primary_video()
+                                {
+                                    let ack = PrimaryAck {
+                                        mid,
+                                        pt,
+                                        seq: record.seq(),
+                                        sent_at: record.local_send_time(),
+                                    };
+                                    if !self.egress_budget.acknowledges_current_primary(ack) {
+                                        current_primary_scope = false;
+                                    } else if record.remote_recv_time().is_some() {
+                                        primary = Some(ack);
+                                    }
+                                }
+                            }),
+                            now,
+                        );
+                        if let Some(rtt) = report_rtt {
+                            self.repair_rtt = Some((now, rtt));
+                        }
+                        let first = egress_first.filter(|_| current_feedback)?;
+                        let rate = bwe
+                            .last_estimate()
+                            .filter(|rate| !rate.is_zero() && *rate != Bitrate::INFINITY);
+                        Some((first, primary, current_primary_scope, evidence.zip(rate)))
+                    })
+                };
+                // The iterator has been drained and its register borrow is over.
+                if let Some((first, primary, current_primary_scope, evidence)) = observation {
+                    let decision = evidence.and_then(|(evidence, rate)| {
+                        let loss_since = now.checked_sub(EGRESS_MAX_AGE)?;
+                        let loss = self
+                            .twcc_tx_register
+                            .recent_egress_loss(first, loss_since, now)?;
+                        self.egress_measurement = Some((now, rate));
+                        let raw_bps = u32::try_from(rate.as_u64()).ok()?;
+                        Some(EgressDecision {
+                            raw_bps,
+                            loss,
+                            evidence,
+                        })
+                    });
+                    // A decision supported by this batch can include an ACK
+                    // or loss from a retired payload type. It is still a
+                    // transport diagnostic, but cannot qualify the new video.
+                    if current_primary_scope {
+                        self.egress_budget.observe(primary, now, decision);
                     }
                 }
                 need_configure_pacer = true;
@@ -1400,11 +1467,31 @@ impl Session {
         let protected = srtp_tx.protect_rtp(buf, &header, *seq_no);
 
         if twcc_enabled {
-            let packet_id = if let Some(cluster) = cluster_id {
+            let kind = if is_padding || header.ssrc.is_probe() {
+                PacketKind::Padding
+            } else if header.ssrc != stream.ssrc() {
+                PacketKind::Rtx
+            } else if media.kind().is_audio() {
+                PacketKind::Audio
+            } else {
+                PacketKind::Video(media.mid())
+            };
+            let mut packet_id = if let Some(cluster) = cluster_id {
                 TwccPacketId::with_cluster(twcc_seq, cluster)
             } else {
                 TwccPacketId::new(twcc_seq)
             };
+            if let PacketKind::Video(mid) = kind
+                && let Some(params) = main_payload_params(&self.codec_config, header.payload_type)
+            {
+                // Normalize a RED wrapper to its actual primary codec PT.
+                let pt = params.pt();
+                self.egress_budget
+                    .record_primary_send(mid, pt, params.spec(), twcc_seq.into());
+                packet_id = packet_id.with_primary_video(mid, pt);
+            }
+            self.egress_budget
+                .record(now, kind, twcc_enabled, payload_size);
             self.twcc_tx_register
                 .register_seq(packet_id, now, payload_size);
         }
@@ -1538,8 +1625,137 @@ impl Session {
     pub fn reset_bwe(&mut self, init_bitrate: Bitrate) {
         if let Some(bwe) = self.bwe.as_mut() {
             bwe.reset(init_bitrate);
+            self.egress_first_twcc = self.egress_first_twcc.map(|_| self.twcc.into());
+            self.egress_measurement = None;
+            self.egress_budget.clear_observation();
             self.configure_pacer();
         }
+    }
+
+    pub(crate) fn update_egress_sdp(&mut self, sdp: &Sdp) {
+        // Media::remote_pts retains its originally negotiated list. For passive
+        // proof, use the actual accepted SDP for every subsequent change.
+        let codecs = sdp
+            .media_lines
+            .iter()
+            .filter(|line| line.typ == MediaType::Video)
+            .map(|line| {
+                let mid = line.mid();
+                let codecs = if line.direction().is_receiving()
+                    && self
+                        .media_by_mid(mid)
+                        .is_some_and(Self::has_egress_video_transport)
+                {
+                    line.rtp_params()
+                        .into_iter()
+                        .filter_map(|remote| {
+                            let pt = remote.pt();
+                            let compatible = self.codec_config.params().iter().any(|params| {
+                                params.pt() == pt
+                                    && params.fb_transport_cc()
+                                    && params.match_score(&remote).is_some()
+                            });
+                            (line.pts.contains(&pt) && remote.fb_transport_cc() && compatible)
+                                .then_some((pt, remote.spec()))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (mid, codecs)
+            })
+            .collect();
+        let medias = &self.medias;
+        self.egress_budget
+            .update_negotiated_primary_codecs(codecs, |mid| {
+                medias.iter().any(|media| media.mid() == mid)
+            });
+    }
+
+    pub(crate) fn start_egress_observation(&mut self, now: Instant) {
+        self.egress_first_twcc = Some(self.twcc.into());
+        self.egress_measurement = None;
+        self.egress_budget.start_route(now);
+    }
+
+    pub(crate) fn clear_egress_observation(&mut self) {
+        self.egress_first_twcc = None;
+        self.egress_measurement = None;
+        self.egress_budget.clear_observation();
+    }
+
+    pub(crate) fn egress_route_epoch(&self) -> Option<u64> {
+        self.egress_first_twcc?;
+        self.egress_budget.route_epoch()
+    }
+
+    pub(crate) fn current_egress_feedback(
+        &self,
+        now: Instant,
+        not_before: Instant,
+    ) -> Option<(Bitrate, f32)> {
+        let first = self.egress_first_twcc?;
+        let (at, estimate) = self.egress_measurement?;
+        let cutoff = now.checked_sub(EGRESS_MAX_AGE)?.max(not_before);
+        if at < cutoff || at > now {
+            return None;
+        }
+        let loss = self
+            .twcc_tx_register
+            .recent_egress_loss(first, cutoff, now)?;
+        Some((estimate, loss))
+    }
+
+    pub(crate) fn current_video_egress_evidence(
+        &self,
+        now: Instant,
+        not_before: Instant,
+        primary_mid: Mid,
+        primary_pt: Option<Pt>,
+    ) -> Option<QualifiedVideoEgressBudget> {
+        self.egress_first_twcc?;
+        let mut sending = self.sending_video_mids();
+        if sending.next() != Some(primary_mid) || sending.next().is_some() {
+            return None;
+        }
+        self.egress_budget
+            .get_qualified(now, not_before, |mid, pt, codec| {
+                mid == primary_mid
+                    && primary_pt.is_none_or(|selected| pt == selected)
+                    && self.has_live_primary_codec(mid, pt, codec)
+            })
+    }
+
+    pub(crate) fn current_transport_video_egress_budget(
+        &self,
+        now: Instant,
+        not_before: Instant,
+    ) -> Option<QualifiedVideoEgressBudget> {
+        self.egress_first_twcc?;
+        self.egress_budget
+            .get_qualified(now, not_before, |mid, pt, codec| {
+                self.has_live_primary_codec(mid, pt, codec)
+            })
+    }
+
+    fn has_live_primary_codec(&self, mid: Mid, pt: Pt, codec: CodecSpec) -> bool {
+        self.egress_budget.permits_primary_pt(mid, pt)
+            && self
+                .media_by_mid(mid)
+                .is_some_and(Self::has_egress_video_transport)
+            && self.codec_config.params().iter().any(|params| {
+                params.pt() == pt && params.fb_transport_cc() && params.spec() == codec
+            })
+    }
+
+    fn has_egress_video_transport(media: &Media) -> bool {
+        media.kind().is_video()
+            && media.direction().is_sending()
+            && !media.stopped()
+            && media
+                .remote_extmap()
+                .id_of(Extension::TransportSequenceNumber)
+                .is_some()
     }
 
     pub(crate) fn mark_repair_route(&mut self, now: Instant, replace: bool) {
@@ -1605,6 +1821,7 @@ impl Session {
     }
 
     pub fn remove_media(&mut self, mid: Mid) {
+        self.egress_budget.forget_primary(mid);
         self.medias.retain(|media| media.mid() != mid);
         self.streams.remove_streams_by_mid(mid);
     }
@@ -1779,6 +1996,7 @@ impl Session {
         media.set_direction(direction);
 
         if old_dir.is_sending() && !direction.is_sending() {
+            self.egress_budget.forget_primary(mid);
             self.streams.reset_buffers_tx(mid);
         }
 
@@ -1920,6 +2138,518 @@ mod tests {
         session
             .handle_rtcp(at, &packet, on_nominated_route, &mut Readiness::idle().wake())
             .unwrap();
+    }
+
+    #[test]
+    fn passive_budget_requires_authenticated_current_route_primary_feedback() {
+        let start = Instant::now();
+        let seed = Bitrate::mbps(1);
+        let config = RtcConfig::default().enable_bwe(Some(seed));
+        let mut session = keyed_session_with_config(&config);
+        let mid = Mid::from("vid");
+        let media = Media::from_direct_api(
+            mid,
+            0,
+            crate::media::MediaKind::Video,
+            session.exts.cloned_with_type(false),
+        );
+        let pt = Session::probe_pt(&media, &session.codec_config, None).unwrap();
+        session.add_media(media);
+        session.start_egress_observation(start);
+        let route = session.egress_route_epoch();
+        let mut receiver = TwccRecvRegister::new(16);
+        let send = |session: &mut Session, receiver: &mut TwccRecvRegister, at, current| {
+            let seq = session.twcc;
+            session.twcc += 1;
+            let codec = main_payload_params(&session.codec_config, pt)
+                .unwrap()
+                .spec();
+            session
+                .egress_budget
+                .record_primary_send(mid, pt, codec, seq.into());
+            session.twcc_tx_register.register_seq(
+                TwccPacketId::new(seq).with_primary_video(mid, pt),
+                at,
+                1_200,
+            );
+            receiver.update_seq(seq.into(), at + Duration::from_millis(20));
+            test_rtcp(
+                session,
+                at + Duration::from_millis(40),
+                &[&receiver.build_report(80).unwrap()],
+                current,
+            );
+        };
+
+        let bad = session.handle_rtcp(start, &[0; 32], true, &mut Readiness::idle().wake());
+        assert!(bad.is_none());
+        for index in 0..=5 {
+            send(
+                &mut session,
+                &mut receiver,
+                start + Duration::from_millis(index * 100),
+                false,
+            );
+        }
+        let checked = start + Duration::from_millis(550);
+        assert!(session.current_egress_feedback(checked, start).is_none());
+        assert!(
+            session
+                .current_video_egress_evidence(checked, start, mid, None)
+                .is_none()
+        );
+        session.reset_bwe(seed);
+        assert_eq!(session.egress_route_epoch(), route);
+
+        let resumed = start + Duration::from_secs(1);
+        for index in 0..=5 {
+            send(
+                &mut session,
+                &mut receiver,
+                resumed + Duration::from_millis(index * 100),
+                true,
+            );
+        }
+        let observed = resumed + Duration::from_millis(540);
+        let evidence = session
+            .current_video_egress_evidence(observed, resumed, mid, None)
+            .unwrap();
+        assert_eq!(
+            evidence.evidence,
+            crate::EgressEstimateEvidence::ObservedThroughput
+        );
+        assert_eq!(evidence.budget.measured_at, observed);
+        assert_eq!(
+            session.current_transport_video_egress_budget(observed, resumed),
+            Some(evidence)
+        );
+
+        session.clear_egress_observation();
+        assert!(session.current_egress_feedback(observed, resumed).is_none());
+        session.start_egress_observation(observed);
+        assert_ne!(session.egress_route_epoch(), route);
+        assert!(
+            session
+                .current_video_egress_evidence(observed, resumed, mid, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn passive_budget_rejects_old_payload_feedback_after_same_mid_rollover() {
+        let start = Instant::now();
+        let config = RtcConfig::default().enable_bwe(Some(Bitrate::mbps(1)));
+        let mut session = keyed_session_with_config(&config);
+        let mid = Mid::from("v0");
+        let media = Media::from_direct_api(
+            mid,
+            0,
+            crate::media::MediaKind::Video,
+            session.exts.cloned_with_type(false),
+        );
+        let mut candidates = session.codec_config.params().iter().filter(|params| {
+            Session::probe_pt(&media, &session.codec_config, Some(params.pt())).is_some()
+        });
+        let old = candidates.next().unwrap().pt();
+        let next = candidates.find(|params| params.pt() != old).unwrap().pt();
+        session.add_media(media);
+        session.start_egress_observation(start);
+
+        let send = |session: &mut Session, pt, at| {
+            let seq = session.twcc;
+            session.twcc += 1;
+            let codec = main_payload_params(&session.codec_config, pt)
+                .unwrap()
+                .spec();
+            session
+                .egress_budget
+                .record_primary_send(mid, pt, codec, seq.into());
+            session.twcc_tx_register.register_seq(
+                TwccPacketId::new(seq).with_primary_video(mid, pt),
+                at,
+                1_200,
+            );
+            seq
+        };
+        let report = |session: &mut Session, receiver: &mut TwccRecvRegister, seq, arrived, at| {
+            receiver.update_seq(seq, arrived);
+            test_rtcp(session, at, &[&receiver.build_report(80).unwrap()], true);
+        };
+        let read =
+            |session: &Session, at| session.current_video_egress_evidence(at, start, mid, None);
+        let mut receiver = TwccRecvRegister::new(16);
+        for index in 0..=5 {
+            let at = start + Duration::from_millis(index * 100);
+            let seq = send(&mut session, old, at);
+            report(
+                &mut session,
+                &mut receiver,
+                seq.into(),
+                at + Duration::from_millis(20),
+                at + Duration::from_millis(40),
+            );
+        }
+        assert!(read(&session, start + Duration::from_millis(550)).is_some());
+
+        let mut pending = (0..6)
+            .map(|index| {
+                let sent = start + Duration::from_millis(600 + index * 100);
+                let seq = send(&mut session, old, sent);
+                (seq, sent)
+            })
+            .collect::<Vec<_>>();
+        let rollover = start + Duration::from_millis(1_120);
+        let first_next = send(&mut session, next, rollover);
+        assert!(read(&session, rollover).is_none());
+        assert!(
+            session
+                .current_transport_video_egress_budget(rollover, start)
+                .is_none()
+        );
+        let (last_old, last_sent) = pending.pop().unwrap();
+        for (index, (seq, sent)) in pending.into_iter().enumerate() {
+            report(
+                &mut session,
+                &mut receiver,
+                seq.into(),
+                sent + Duration::from_millis(20),
+                rollover + Duration::from_millis(20 + index as u64),
+            );
+        }
+        assert!(read(&session, rollover + Duration::from_millis(30)).is_none());
+
+        // In one report the retired ACK completes a bitrate window and the
+        // new ACK is available as a tempting, but invalid, rate witness.
+        receiver.update_seq(last_old.into(), last_sent + Duration::from_millis(20));
+        receiver.update_seq(first_next.into(), rollover + Duration::from_millis(20));
+        let mixed_at = rollover + Duration::from_millis(40);
+        test_rtcp(&mut session, mixed_at, &[&receiver.build_report(80).unwrap()], true);
+        assert_eq!(session.egress_measurement.map(|(at, _)| at), Some(mixed_at));
+        assert!(read(&session, mixed_at).is_none());
+        for index in 1..=8 {
+            let at = rollover + Duration::from_millis(index * 100);
+            let seq = send(&mut session, next, at);
+            report(
+                &mut session,
+                &mut receiver,
+                seq.into(),
+                at + Duration::from_millis(20),
+                at + Duration::from_millis(40),
+            );
+        }
+        let at = rollover + Duration::from_millis(840);
+        let evidence = read(&session, at).unwrap();
+        assert!(evidence.budget.measured_at >= rollover);
+        assert_eq!(
+            session.current_transport_video_egress_budget(at, start),
+            Some(evidence)
+        );
+
+        let new_route_at = at + Duration::from_millis(20);
+        let retired = send(&mut session, next, new_route_at);
+        let old_epoch = session.egress_route_epoch();
+        session.start_egress_observation(new_route_at);
+        let fresh = send(&mut session, next, new_route_at);
+        assert_ne!(session.egress_route_epoch(), old_epoch);
+        receiver.update_seq(retired.into(), new_route_at + Duration::from_millis(10));
+        receiver.update_seq(fresh.into(), new_route_at + Duration::from_millis(11));
+        let mixed_at = new_route_at + Duration::from_millis(40);
+        test_rtcp(
+            &mut session,
+            mixed_at,
+            &[&receiver.build_report(80).unwrap()],
+            true,
+        );
+        let registered = (&session.twcc_tx_register).into_iter().rev().take(2);
+        assert!(
+            registered
+                .into_iter()
+                .all(|record| record.remote_recv_time().is_some())
+        );
+        assert!(
+            session
+                .current_egress_feedback(mixed_at, new_route_at)
+                .is_none()
+        );
+        assert!(read(&session, mixed_at).is_none());
+
+        for index in 1..=8 {
+            let at = new_route_at + Duration::from_millis(index * 100);
+            let seq = send(&mut session, next, at);
+            report(
+                &mut session,
+                &mut receiver,
+                seq.into(),
+                at + Duration::from_millis(20),
+                at + Duration::from_millis(40),
+            );
+        }
+        let observed = read(&session, new_route_at + Duration::from_millis(840)).unwrap();
+        assert_eq!(
+            Some(observed.budget.route_epoch),
+            session.egress_route_epoch()
+        );
+    }
+
+    #[test]
+    fn passive_budget_discriminates_same_clock_old_route_mixed_feedback() {
+        let start = Instant::now();
+        let mut observed = Vec::new();
+        for mixed in [false, true] {
+            let config = RtcConfig::default().enable_bwe(Some(Bitrate::mbps(1)));
+            let mut session = keyed_session_with_config(&config);
+            let mid = Mid::from("v0");
+            let media = Media::from_direct_api(
+                mid,
+                0,
+                crate::media::MediaKind::Video,
+                session.exts.cloned_with_type(false),
+            );
+            let pt = Session::probe_pt(&media, &session.codec_config, None).unwrap();
+            let codec = main_payload_params(&session.codec_config, pt)
+                .unwrap()
+                .spec();
+            session.add_media(media);
+            session.start_egress_observation(start);
+            let mut receiver = TwccRecvRegister::new(16);
+            let send = |session: &mut Session, at| -> TwccSeq {
+                let seq = session.twcc.into();
+                session.twcc += 1;
+                session
+                    .egress_budget
+                    .record_primary_send(mid, pt, codec, seq);
+                session.twcc_tx_register.register_seq(
+                    TwccPacketId::new(seq).with_primary_video(mid, pt),
+                    at,
+                    1_200,
+                );
+                seq
+            };
+            for index in 0..5 {
+                let sent = start + Duration::from_millis(index * 100);
+                let seq = send(&mut session, sent);
+                receiver.update_seq(seq, sent + Duration::from_millis(20));
+                test_rtcp(
+                    &mut session,
+                    sent + Duration::from_millis(40),
+                    &[&receiver.build_report(80).unwrap()],
+                    true,
+                );
+            }
+
+            // Either arm finishes the 500 ms initial throughput window.
+            // The earlier sequence in the mixed report is the only difference.
+            let cut = start + Duration::from_millis(500);
+            let retired = send(&mut session, cut);
+            session.start_egress_observation(cut);
+            let current = send(&mut session, cut);
+            if mixed {
+                receiver.update_seq(retired, cut + Duration::from_millis(20));
+            }
+            receiver.update_seq(current, cut + Duration::from_millis(21));
+            let feedback = cut + Duration::from_millis(140);
+            let report = receiver.build_report(80).unwrap();
+            test_rtcp(&mut session, feedback, &[&report], true);
+
+            assert!(
+                (&session.twcc_tx_register).into_iter().any(|record| {
+                    record.seq() == current && record.remote_recv_time().is_some()
+                })
+            );
+            observed.push((
+                session.egress_measurement.map(|(at, _)| at),
+                session
+                    .current_video_egress_evidence(feedback, cut, mid, Some(pt))
+                    .is_some(),
+            ));
+        }
+        assert_eq!(
+            observed,
+            vec![
+                (Some(start + Duration::from_millis(640)), true),
+                (None, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn passive_budget_retires_pt_and_compatible_format_through_sdp_without_rtp() {
+        use crate::format::Codec;
+        use crate::sdp::{FormatParam, MediaAttribute, Msid, SdpOffer};
+
+        let start = Instant::now();
+        let crypto = Arc::new(crate::crypto::test_default_provider().clone());
+        let mut local = RtcConfig::default()
+            .set_crypto_provider(crypto.clone())
+            .build(start);
+        let mut remote = RtcConfig::default()
+            .set_crypto_provider(crypto)
+            .build(start);
+        let mut change = remote.sdp_api();
+        let mid = change.add_media(
+            crate::media::MediaKind::Video,
+            Direction::RecvOnly,
+            None,
+            None,
+            None,
+        );
+        let (offer, pending) = change.apply().unwrap();
+        let original = Sdp::parse(&offer.to_sdp_string()).unwrap();
+        let answer = local.sdp_api().accept_offer(offer).unwrap();
+        remote.sdp_api().accept_answer(pending, answer).unwrap();
+
+        let original_video = original
+            .media_lines
+            .iter()
+            .find(|line| line.mid() == mid)
+            .unwrap();
+        let available = original_video.rtp_params();
+        let session = &local.session;
+        let media = session.media_by_mid(mid).unwrap();
+        let offered = available.iter().filter(|params| {
+            Session::probe_pt(media, &session.codec_config, Some(params.pt())).is_some()
+        });
+        let a = offered
+            .clone()
+            .find(|params| params.spec().codec == Codec::H264)
+            .unwrap()
+            .pt();
+        let b = offered
+            .clone()
+            .find(|params| params.pt() != a)
+            .unwrap()
+            .pt();
+
+        let report_at = start + Duration::from_millis(200);
+        let publish_a = |rtc: &mut crate::Rtc, seq, sent_at, measured_at| {
+            let session = &mut rtc.session;
+            let codec = main_payload_params(&session.codec_config, a)
+                .unwrap()
+                .spec();
+            session
+                .egress_budget
+                .record_primary_send(mid, a, codec, seq);
+            session.egress_budget.observe(
+                Some(PrimaryAck {
+                    mid,
+                    pt: a,
+                    seq,
+                    sent_at,
+                }),
+                measured_at,
+                Some(EgressDecision {
+                    raw_bps: 1_000_000,
+                    loss: 0.0,
+                    evidence: crate::EgressEstimateEvidence::ObservedThroughput,
+                }),
+            );
+        };
+        local.session.start_egress_observation(start);
+        publish_a(&mut local, 1u64.into(), start, report_at);
+        let read = |rtc: &crate::Rtc, pt| {
+            rtc.session
+                .current_video_egress_evidence(report_at, start, mid, pt)
+        };
+        assert!(read(&local, Some(a)).is_some());
+        assert!(read(&local, Some(b)).is_none());
+
+        let mut harmless = original.clone();
+        harmless.media_lines[0]
+            .attrs
+            .retain(|a| !matches!(a, MediaAttribute::Msid(_)));
+        harmless.media_lines[0]
+            .attrs
+            .push(MediaAttribute::Msid(Msid {
+                stream_id: "other-stream".into(),
+                track_id: "other-track".into(),
+            }));
+        local
+            .sdp_api()
+            .accept_offer(SdpOffer::from(harmless))
+            .unwrap();
+        assert!(read(&local, Some(a)).is_some());
+
+        let mut b_only = original.clone();
+        let line = b_only
+            .media_lines
+            .iter_mut()
+            .find(|line| line.mid() == mid)
+            .unwrap();
+        line.pts.retain(|pt| *pt == b);
+        line.attrs.retain(|attr| match attr {
+            MediaAttribute::RtpMap { pt, .. }
+            | MediaAttribute::RtcpFb { pt, .. }
+            | MediaAttribute::Fmtp { pt, .. } => *pt == b,
+            _ => true,
+        });
+        local
+            .sdp_api()
+            .accept_offer(SdpOffer::from(b_only))
+            .unwrap();
+        assert!(read(&local, None).is_none());
+        assert!(!local.session.egress_budget.permits_primary_pt(mid, a));
+        assert!(local.session.egress_budget.permits_primary_pt(mid, b));
+
+        // No B was sent. Returning to A must not revive its earlier witness.
+        local
+            .sdp_api()
+            .accept_offer(SdpOffer::from(original.clone()))
+            .unwrap();
+        assert!(read(&local, Some(a)).is_none());
+        assert!(read(&local, Some(b)).is_none());
+        publish_a(&mut local, 2u64.into(), report_at, report_at);
+        assert!(read(&local, Some(a)).is_some());
+        assert!(read(&local, Some(b)).is_none());
+
+        let old_spec = available
+            .iter()
+            .find(|params| params.pt() == a)
+            .unwrap()
+            .spec();
+        let mut remap = original.clone();
+        let line = remap
+            .media_lines
+            .iter_mut()
+            .find(|line| line.mid() == mid)
+            .unwrap();
+        let old_level = line
+            .attrs
+            .iter_mut()
+            .find_map(|attr| match attr {
+                MediaAttribute::Fmtp { pt, values } if *pt == a => {
+                    values.iter_mut().find_map(|value| match value {
+                        FormatParam::ProfileLevelId(level) => Some(level),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap();
+        // Same profile and packetization, compatible level change on the same PT.
+        assert_eq!(*old_level & 0xff, 0x1f);
+        *old_level = (*old_level & !0xff) | 0x1e;
+        let remapped = line
+            .rtp_params()
+            .into_iter()
+            .find(|params| params.pt() == a)
+            .unwrap();
+        assert_ne!(remapped.spec(), old_spec);
+        assert!(
+            main_payload_params(&local.session.codec_config, a)
+                .unwrap()
+                .match_score(&remapped)
+                .is_some()
+        );
+        local.sdp_api().accept_offer(SdpOffer::from(remap)).unwrap();
+        assert!(local.session.egress_budget.permits_primary_pt(mid, a));
+        assert!(read(&local, Some(a)).is_none());
+        local
+            .sdp_api()
+            .accept_offer(SdpOffer::from(original))
+            .unwrap();
+        assert!(read(&local, Some(a)).is_none());
+        publish_a(&mut local, 3u64.into(), report_at, report_at);
+        assert!(read(&local, Some(a)).is_some());
     }
 
     #[test]

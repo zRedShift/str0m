@@ -853,6 +853,9 @@ use util::{Soonest, not_happening};
 mod poll;
 use crate::poll::Readiness;
 
+mod egress_budget;
+pub use egress_budget::{EgressEstimateEvidence, QualifiedVideoEgressBudget, VideoEgressBudget};
+
 mod session;
 use session::Session;
 
@@ -1665,10 +1668,14 @@ impl Rtc {
         while let Some(e) = self.ice.poll_event() {
             match e {
                 IceAgentEvent::IceRestart(_) => {
+                    self.session.clear_egress_observation();
                     self.session.clear_repair_route();
                     self.session.clear_fallback_remb(self.last_now);
                 }
                 IceAgentEvent::IceConnectionStateChange(v) => {
+                    if !v.is_connected() {
+                        self.session.clear_egress_observation();
+                    }
                     if matches!(v, IceConnectionState::Disconnected) {
                         self.session.clear_repair_route();
                         self.session.reset_bounded_bwe_path(self.last_now);
@@ -1708,13 +1715,27 @@ impl Rtc {
                         Pii(destination),
                         proto,
                     );
+                    let nomination_generation =
+                        self.ice
+                            .nominated_send_route_generation(proto, source, destination);
+                    if nomination_generation.is_some() {
+                        if self
+                            .send_addr
+                            .as_ref()
+                            .and_then(|send| send.nomination_generation)
+                            != nomination_generation
+                            || self.session.egress_route_epoch().is_none()
+                        {
+                            self.session.start_egress_observation(self.last_now);
+                        }
+                    } else {
+                        self.session.clear_egress_observation();
+                    }
                     self.send_addr = Some(SendAddr {
                         proto,
                         source,
                         destination,
-                        nomination_generation: self
-                            .ice
-                            .nominated_send_route_generation(proto, source, destination),
+                        nomination_generation,
                     });
                 }
             }
@@ -2313,6 +2334,89 @@ impl Rtc {
     /// Only relevant if BWE was enabled in the [`RtcConfig::enable_bwe()`]
     pub fn bwe(&mut self) -> Bwe {
         Bwe::new(self)
+    }
+
+    fn has_current_egress_nomination(&self) -> bool {
+        self.is_connected()
+            && self.send_addr.as_ref().is_some_and(|send| {
+                self.ice
+                    .nominated_send_route_generation(send.proto, send.source, send.destination)
+                    .is_some_and(|generation| send.nomination_generation == Some(generation))
+            })
+    }
+
+    /// Identify the currently installed live ICE sending nomination.
+    pub fn egress_route_epoch(&self) -> Option<u64> {
+        self.has_current_egress_nomination()
+            .then(|| self.session.egress_route_epoch())
+            .flatten()
+    }
+
+    /// Observe recent TWCC estimate and retained reported loss for this transport.
+    ///
+    /// The estimate reflects an accepted ACK measurement or a binding congestion
+    /// decision. It is a diagnostic and does not establish probe headroom.
+    pub fn current_egress_feedback(
+        &self,
+        now: Instant,
+        not_before: Instant,
+    ) -> Option<(Bitrate, f32)> {
+        self.has_current_egress_nomination()
+            .then(|| self.session.current_egress_feedback(now, not_before))
+            .flatten()
+    }
+
+    /// Observe the sole outgoing video's last serialized primary scope.
+    ///
+    /// This MID-only observation does not imply that an application-selected
+    /// codec has sent any packets. Use the payload-qualified method when the
+    /// caller has selected a specific primary payload type.
+    pub fn current_video_egress_evidence(
+        &self,
+        now: Instant,
+        not_before: Instant,
+        primary_mid: Mid,
+    ) -> Option<QualifiedVideoEgressBudget> {
+        self.has_current_egress_nomination()
+            .then(|| {
+                self.session
+                    .current_video_egress_evidence(now, not_before, primary_mid, None)
+            })
+            .flatten()
+    }
+
+    /// Observe only when the sole outgoing video's live primary witness matches this PT.
+    pub fn current_video_egress_evidence_for_payload(
+        &self,
+        now: Instant,
+        not_before: Instant,
+        primary_mid: Mid,
+        primary_pt: Pt,
+    ) -> Option<QualifiedVideoEgressBudget> {
+        self.has_current_egress_nomination()
+            .then(|| {
+                self.session.current_video_egress_evidence(
+                    now,
+                    not_before,
+                    primary_mid,
+                    Some(primary_pt),
+                )
+            })
+            .flatten()
+    }
+
+    /// Observe the shared transport budget across its current outgoing videos.
+    pub fn current_transport_video_egress_budget(
+        &self,
+        now: Instant,
+        not_before: Instant,
+    ) -> Option<QualifiedVideoEgressBudget> {
+        self.has_current_egress_nomination()
+            .then(|| {
+                self.session
+                    .current_transport_video_egress_budget(now, not_before)
+            })
+            .flatten()
     }
 
     fn is_correct_change_id(&self, change_id: usize) -> bool {

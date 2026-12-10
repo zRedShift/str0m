@@ -38,7 +38,7 @@ impl AckedBitrateEstimator {
         }
     }
 
-    pub(super) fn update(&mut self, receive_time: Instant, packet_size: DataSize) {
+    pub(super) fn update(&mut self, receive_time: Instant, packet_size: DataSize) -> bool {
         let window = if self.estimate.is_none() {
             // Use the initial, larger, window at first
             self.initial_window
@@ -49,13 +49,13 @@ impl AckedBitrateEstimator {
             self.update_window(receive_time, packet_size, window)
         else {
             // No update
-            return;
+            return false;
         };
 
         let Some(estimate) = self.estimate else {
             // This is the initial estimate, use it to initialize the estimate.
             self.estimate = Some(sample_estimate);
-            return;
+            return true;
         };
 
         let scale = if is_small_sample && sample_estimate < estimate {
@@ -86,6 +86,7 @@ impl AckedBitrateEstimator {
         self.estimate = Some(Bitrate::bps(new_estimate.ceil() as u64));
         self.estimate_var =
             (sample_var * pred_bitrate_estimate_var) / (sample_var + pred_bitrate_estimate_var);
+        true
     }
 
     pub(super) fn current_estimate(&self) -> Option<Bitrate> {

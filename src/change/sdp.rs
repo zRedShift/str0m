@@ -976,6 +976,7 @@ fn apply_offer(session: &mut Session, offer: SdpOffer) -> Result<(), RtcError> {
     add_new_lines(session, &new_lines, true, bundle_mids).map_err(RtcError::RemoteSdp)?;
 
     ensure_stream_tx(session);
+    session.update_egress_sdp(&offer);
 
     Ok(())
 }
@@ -1003,6 +1004,7 @@ fn apply_answer(
     add_pending_changes(session, pending);
 
     ensure_stream_tx(session);
+    session.update_egress_sdp(&answer);
 
     Ok(())
 }

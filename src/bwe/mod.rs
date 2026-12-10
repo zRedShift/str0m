@@ -18,6 +18,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use crate::Reason;
+use crate::egress_budget::EgressEstimateEvidence;
 use crate::rtp_::{Bitrate, DataSize, TwccClusterId, TwccSendRecord, TwccSeq};
 use crate::util::Soonest;
 
@@ -128,14 +129,14 @@ impl Bwe {
         &mut self,
         records: impl Iterator<Item = &'t crate::rtp_::TwccSendRecord>,
         now: Instant,
-    ) {
+    ) -> Option<EgressEstimateEvidence> {
         let path_started_at = self.path_started_at;
         self.bwe.update(
             records.filter(|record| {
                 path_started_at.is_none_or(|start| record.local_send_time() >= start)
             }),
             now,
-        );
+        )
     }
 
     pub fn poll_estimate(&mut self) -> Option<Bitrate> {
@@ -235,11 +236,15 @@ impl SendSideBandwidthEstimator {
         self.alr_detector.use_current_googcc_defaults();
     }
 
-    /// Record a packet from a TWCC report.
-    pub fn update<'t>(&mut self, records: impl Iterator<Item = &'t TwccSendRecord>, now: Instant) {
+    /// Apply the existing estimator update and classify the feedback for observation.
+    pub fn update<'t>(
+        &mut self,
+        records: impl Iterator<Item = &'t TwccSendRecord>,
+        now: Instant,
+    ) -> Option<EgressEstimateEvidence> {
         let send_records: Vec<_> = records.collect();
         if send_records.is_empty() {
-            return;
+            return None;
         }
         let _ = self.started_at.get_or_insert(now);
 
@@ -270,6 +275,7 @@ impl SendSideBandwidthEstimator {
 
         let accept_probe = !bounded || self.feedback_allows_bounded_probe(now);
         let estimate_before_probe = self.last_estimate();
+        let loss_before_feedback = self.loss_controller.loss_based_result();
         let mut latest_probe_result = None;
         for (config, mut bitrate) in self.probe_estimator.update(send_records.iter().copied()) {
             if !accept_probe {
@@ -297,8 +303,10 @@ impl SendSideBandwidthEstimator {
         }
         acked_packets.sort_by(AckedPacket::order_by_receive_time);
 
+        let mut accepted_acked_sample = false;
         for acked_packet in acked_packets.iter() {
-            self.acked_bitrate_estimator
+            accepted_acked_sample |= self
+                .acked_bitrate_estimator
                 .update(acked_packet.remote_recv_time, acked_packet.size);
         }
 
@@ -310,13 +318,10 @@ impl SendSideBandwidthEstimator {
         let is_probe_result = probe_result.is_some();
 
         // Update delay controller with the latest probe result
-        let maybe_estimate =
+        let (maybe_estimate, new_overuse) =
             self.delay_controller
                 .update(&acked_packets, acked_bitrate, probe_result, now);
-
-        let Some(delay_estimate) = maybe_estimate else {
-            return;
-        };
+        let delay_estimate = maybe_estimate?;
 
         let loss = if count == 0 {
             0.0
@@ -325,37 +330,52 @@ impl SendSideBandwidthEstimator {
         };
         log_loss!(loss);
 
-        // During startup with no loss, use delay-based estimate directly
+        // During startup with no loss, use delay-based estimate directly.
         if in_startup_phase(self.started_at, now) && loss <= 0.001 {
             self.loss_controller.set_bandwidth_estimate(delay_estimate);
-            return;
-        }
-
-        // When probe succeeds, set bandwidth directly
-        if is_probe_result {
-            self.loss_controller.set_bandwidth_estimate(delay_estimate);
-        }
-
-        if let Some(acked_bitrate) = acked_bitrate {
-            self.loss_controller.set_acknowledged_bitrate(acked_bitrate);
-        }
-
-        // This corresponds to UpdateLossBasedEstimator + UpdateEstimate
-        self.loss_controller
-            .update_bandwidth_estimate(&send_records, delay_estimate);
-
-        // Loss-based result is capped by delay_based_limit
-        let loss_result = self.loss_controller.loss_based_result();
-        if let Some(loss_estimate) = loss_result.bandwidth_estimate {
-            if loss_estimate > delay_estimate {
-                // Loss controller produced higher estimate than delay controller
-                // Cap it at delay estimate (delay controller is the upper limit)
+        } else {
+            // When a probe succeeds, set bandwidth directly.
+            if is_probe_result {
                 self.loss_controller.set_bandwidth_estimate(delay_estimate);
             }
+            if let Some(acked_bitrate) = acked_bitrate {
+                self.loss_controller.set_acknowledged_bitrate(acked_bitrate);
+            }
+            self.loss_controller
+                .update_bandwidth_estimate(&send_records, delay_estimate);
+
+            let loss_result = self.loss_controller.loss_based_result();
+            if loss_result
+                .bandwidth_estimate
+                .is_some_and(|estimate| estimate > delay_estimate)
+            {
+                self.loss_controller.set_bandwidth_estimate(delay_estimate);
+            }
+            self.propagate_estimate();
         }
 
-        // Feed the (possibly combined) estimate into subcomponents wanting it.
-        self.propagate_estimate();
+        // The existing estimator may accept a probe before a full route-scoped
+        // witness exists. Preserve that control behavior without publishing it.
+        if is_probe_result {
+            return None;
+        }
+        let estimate = self.last_estimate()?;
+        let reduced = estimate_before_probe.is_some_and(|prior| estimate < prior);
+        let loss_after_feedback = self.loss_controller.loss_based_result();
+        if reduced && new_overuse && estimate == delay_estimate {
+            Some(EgressEstimateEvidence::DelayOveruse)
+        } else if reduced
+            && loss_after_feedback.state == LossControllerState::Decreasing
+            && loss_after_feedback.bandwidth_estimate == Some(estimate)
+            && (loss_before_feedback.state != LossControllerState::Decreasing
+                || loss_before_feedback
+                    .bandwidth_estimate
+                    .is_some_and(|prior| estimate < prior))
+        {
+            Some(EgressEstimateEvidence::LossReduction)
+        } else {
+            accepted_acked_sample.then_some(EgressEstimateEvidence::ObservedThroughput)
+        }
     }
 
     pub fn poll_timeout(&self) -> (Option<Instant>, Reason) {
@@ -613,7 +633,7 @@ mod test {
         assert!(bwe.handle_timeout(desired, true, start).is_some());
         for second in 1..=7 {
             let now = start + Duration::from_secs(second);
-            bwe.update(std::iter::empty(), now);
+            let _ = bwe.update(std::iter::empty(), now);
             assert!(
                 bwe.handle_timeout(desired, true, now).is_none(),
                 "empty feedback must not authorize periodic ALR probes"
@@ -631,7 +651,7 @@ mod test {
             now,
             Some(now - Duration::from_millis(10)),
         );
-        bwe.update(std::iter::once(&record), now);
+        let _ = bwe.update(std::iter::once(&record), now);
         let probe = bwe.handle_timeout(desired, true, now).unwrap();
         assert!(probe.is_alr_probe());
 
@@ -644,6 +664,36 @@ mod test {
                 bwe.handle_timeout(desired, true, now + Duration::from_secs(second))
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn passive_evidence_requires_a_new_accepted_measurement() {
+        let start = Instant::now();
+        for bounded in [false, true] {
+            let mut bwe = Bwe::new(Bitrate::mbps(2));
+            if bounded {
+                bwe.enable_bounded_probing();
+            }
+            assert!(bwe.last_estimate().is_some());
+
+            for index in 0..=5 {
+                let sent = start + Duration::from_millis(index * 100);
+                let received = sent + Duration::from_millis(20);
+                let feedback = received + Duration::from_millis(20);
+                let sample = TwccSendRecord::test_new(
+                    TwccPacketId::new(index),
+                    sent,
+                    1_200,
+                    feedback,
+                    Some(received),
+                );
+                let evidence = bwe.update(std::iter::once(&sample), feedback);
+                assert_eq!(
+                    evidence,
+                    (index == 5).then_some(EgressEstimateEvidence::ObservedThroughput)
+                );
+            }
         }
     }
 
