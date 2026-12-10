@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -13,7 +14,8 @@ const RTX_CACHE_QUANTIZE_SLOTS: usize = DATAGRAM_MAX_PACKET_SIZE / RTX_CACHE_SIZ
 #[derive(Debug)]
 pub(crate) struct RtxCache {
     // Data, new additions here probably need to be cleared in [`clear`].
-    packet_by_seq_no: EvictingBuffer<RtpPacket>,
+    packet_by_seq_no: EvictingBuffer<CachedPacket>,
+    next_repair_ticket: NonZeroU64,
 
     // Technically we want [Option<SeqNo>; X] to indicate the absence of
     // a SeqNo. However We can half the storage space by using the sentinel
@@ -21,10 +23,18 @@ pub(crate) struct RtxCache {
     seq_no_by_quantized_size: [SeqNo; RTX_CACHE_QUANTIZE_SLOTS],
 }
 
+#[derive(Debug)]
+struct CachedPacket {
+    packet: RtpPacket,
+    last_repair_at: Option<Instant>,
+    repair_ticket: Option<NonZeroU64>,
+}
+
 impl RtxCache {
     pub fn new(max_packet_count: usize, max_packet_age: Duration) -> Self {
         Self {
             packet_by_seq_no: EvictingBuffer::new(10, max_packet_age, max_packet_count),
+            next_repair_ticket: NonZeroU64::MIN,
             seq_no_by_quantized_size: [SeqNo::MAX; RTX_CACHE_QUANTIZE_SLOTS],
         }
     }
@@ -33,7 +43,19 @@ impl RtxCache {
         assert!(packet.nackable);
         let seq_no = packet.seq_no;
         let quantized_size = packet.payload.len() / RTX_CACHE_SIZE_QUANTIZER;
-        self.packet_by_seq_no.push(*seq_no, now, packet);
+        // Direct RTP can send the same packet again. The outstanding
+        // repair follows a replacement of a resident entry, including when
+        // unsequenced direct writes have advanced or moved back the cursor.
+        let repair_ticket = self
+            .packet_by_seq_no
+            .get(*seq_no)
+            .and_then(|old| old.repair_ticket);
+        let cached = CachedPacket {
+            packet,
+            last_repair_at: None,
+            repair_ticket,
+        };
+        self.packet_by_seq_no.push(*seq_no, now, cached);
         self.seq_no_by_quantized_size[quantized_size] = seq_no;
         self.remove_old_packets(now);
     }
@@ -43,7 +65,56 @@ impl RtxCache {
     }
 
     pub fn get_cached_packet_by_seq_no(&mut self, seq_no: SeqNo) -> Option<&mut RtpPacket> {
-        self.packet_by_seq_no.get_mut(*seq_no)
+        Some(&mut self.packet_by_seq_no.get_mut(*seq_no)?.packet)
+    }
+
+    pub(super) fn mark_repaired(&mut self, seq_no: SeqNo, now: Instant) {
+        if let Some(cached) = self.packet_by_seq_no.get_mut(*seq_no) {
+            cached.last_repair_at = Some(now);
+        }
+    }
+
+    pub(super) fn queue_repair(
+        &mut self,
+        seq_no: SeqNo,
+        now: Instant,
+        route_rtt: Option<(Instant, Duration)>,
+    ) -> Option<(usize, NonZeroU64)> {
+        let cached = self.packet_by_seq_no.get_mut(*seq_no)?;
+        if cached.repair_ticket.is_some()
+            || cached.last_repair_at.zip(route_rtt).is_some_and(
+                |(sent_at, (route_started_at, rtt))| {
+                    // The old and new path may share one clock tick.
+                    sent_at > route_started_at && now.saturating_duration_since(sent_at) < rtt
+                },
+            )
+        {
+            return None;
+        }
+        let ticket = self.next_repair_ticket;
+        self.next_repair_ticket = ticket.checked_add(1).unwrap_or(NonZeroU64::MIN);
+        cached.repair_ticket = Some(ticket);
+        Some((cached.packet.payload.len(), ticket))
+    }
+
+    pub(super) fn queued_repair_size(&self, seq_no: SeqNo, ticket: NonZeroU64) -> Option<usize> {
+        self.packet_by_seq_no
+            .get(*seq_no)
+            .filter(|cached| cached.repair_ticket == Some(ticket))
+            .map(|cached| cached.packet.payload.len())
+    }
+
+    pub(super) fn take_queued_repair(
+        &mut self,
+        seq_no: SeqNo,
+        ticket: NonZeroU64,
+    ) -> Option<&mut RtpPacket> {
+        let cached = self.packet_by_seq_no.get_mut(*seq_no)?;
+        if cached.repair_ticket != Some(ticket) {
+            return None;
+        }
+        cached.repair_ticket = None;
+        Some(&mut cached.packet)
     }
 
     pub fn get_cached_packet_smaller_than(&mut self, max_size: usize) -> Option<&mut RtpPacket> {
@@ -58,13 +129,13 @@ impl RtxCache {
         self.get_cached_packet_by_seq_no(*seq_no)
     }
 
-    fn remove_old_packets(&mut self, now: Instant) {
+    pub(super) fn remove_old_packets(&mut self, now: Instant) {
         self.packet_by_seq_no.maybe_evict(now);
     }
 
     pub(crate) fn last_packet(&self) -> Option<&[u8]> {
         let packet = self.packet_by_seq_no.last()?;
-        Some(packet.payload.as_ref())
+        Some(packet.packet.payload.as_ref())
     }
 
     pub(crate) fn clear(&mut self) {
@@ -95,6 +166,82 @@ mod test {
             last_sender_info: None,
             nackable: true,
         }
+    }
+
+    #[test]
+    fn in_flight_repair_requires_recent_send_on_current_route() {
+        let start = Instant::now();
+        let mut cache = RtxCache::new(10, Duration::from_secs(3));
+        let seq = 5.into();
+        cache.cache_sent_packet(packet(start, 5, 0), start);
+        let sent_at = after(start, 25);
+        let rtt = Duration::from_millis(200);
+        let (_, ticket) = cache
+            .queue_repair(seq, sent_at, Some((start, rtt)))
+            .unwrap();
+        assert!(cache.queue_repair(seq, sent_at, None).is_none());
+        cache.cache_sent_packet(packet(start, 5, 25), sent_at);
+        assert!(cache.queue_repair(seq, sent_at, None).is_none());
+        assert!(cache.take_queued_repair(seq, ticket).is_some());
+        cache.mark_repaired(seq, sent_at);
+        assert!(
+            cache
+                .queue_repair(seq, after(start, 224), Some((start, rtt)))
+                .is_none()
+        );
+        let (_, ticket) = cache
+            .queue_repair(seq, after(start, 225), Some((start, rtt)))
+            .unwrap();
+        assert!(cache.take_queued_repair(seq, ticket).is_some());
+        assert!(
+            cache
+                .queue_repair(seq, after(start, 226), Some((sent_at, 2 * rtt)))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn out_of_order_primary_replacement_keeps_queued_repair() {
+        let start = Instant::now();
+        let mut cache = RtxCache::new(10, Duration::from_secs(3));
+        let repair_seq = 12.into();
+        cache.cache_sent_packet(packet(start, 10, 0), start);
+        cache.cache_sent_packet(packet(start, 12, 1), after(start, 1));
+        cache.cache_sent_packet(packet(start, 11, 2), after(start, 2));
+        let (_, ticket) = cache.queue_repair(repair_seq, after(start, 3), None).unwrap();
+
+        cache.cache_sent_packet(packet(start, 12, 4), after(start, 4));
+        assert!(cache.queue_repair(repair_seq, after(start, 5), None).is_none());
+        assert_eq!(
+            cache
+                .take_queued_repair(repair_seq, ticket)
+                .map(|packet| packet.timestamp),
+            Some(after(start, 4))
+        );
+    }
+
+    #[test]
+    fn evicted_repair_cannot_consume_a_new_request_for_the_same_sequence() {
+        let start = Instant::now();
+        let mut cache = RtxCache::new(10, Duration::from_secs(3));
+        let seq = 10.into();
+        cache.cache_sent_packet(packet(start, 10, 0), start);
+        let (_, old) = cache.queue_repair(seq, after(start, 1), None).unwrap();
+
+        cache.cache_sent_packet(packet(start, 20, 2), after(start, 2));
+        assert_eq!(cache.queued_repair_size(seq, old), None);
+        cache.cache_sent_packet(packet(start, 10, 3), after(start, 3));
+        let (_, current) = cache.queue_repair(seq, after(start, 4), None).unwrap();
+
+        assert_eq!(cache.queued_repair_size(seq, old), None);
+        assert!(cache.take_queued_repair(seq, old).is_none());
+        assert_eq!(cache.queued_repair_size(seq, current), Some(8));
+        let mut replacement = packet(start, 10, 5);
+        replacement.payload = vec![7; 32].into();
+        cache.cache_sent_packet(replacement, after(start, 5));
+        assert_eq!(cache.queued_repair_size(seq, current), Some(32));
+        assert!(cache.take_queued_repair(seq, current).is_some());
+        assert!(cache.take_queued_repair(seq, current).is_none());
     }
 
     #[test]

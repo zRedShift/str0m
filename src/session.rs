@@ -93,6 +93,9 @@ pub(crate) struct Session {
     last_nack: Instant,
     last_twcc: Instant,
     twcc: u64,
+    bounded_repair: bool,
+    repair_route: Option<(crate::rtp_::TwccSeq, Instant)>,
+    repair_rtt: Option<(Instant, Duration)>,
     twcc_rx_register: TwccRecvRegister,
     twcc_tx_register: TwccSendRegister,
     max_rx_seq_lookup: HashMap<Ssrc, SeqNoWindow>,
@@ -206,6 +209,12 @@ impl Session {
             last_nack: already_happened(),
             last_twcc: already_happened(),
             twcc: 0,
+            bounded_repair: config
+                .bwe_config
+                .as_ref()
+                .is_some_and(|bwe| bwe.bounded_probing),
+            repair_route: None,
+            repair_rtt: None,
             twcc_rx_register: TwccRecvRegister::new(100),
             twcc_tx_register: TwccSendRegister::new(1000),
             max_rx_seq_lookup: HashMap::new(),
@@ -932,6 +941,7 @@ impl Session {
             }
         }
 
+        let repair_rtt = self.current_repair_rtt(now);
         for fb in RtcpFb::from_rtcp(self.feedback_rx.drain(..)) {
             if let RtcpFb::AppSpecificFeedback(asf) = fb {
                 self.pending_app_feedback = Some(AppSpecificFeedback {
@@ -950,8 +960,23 @@ impl Session {
                 trace!("Handle TWCC: {:?}", twcc);
                 let maybe_records = self.twcc_tx_register.apply_report(twcc, now);
 
-                if let (Some(maybe_records), Some(bwe)) = (maybe_records, &mut self.bwe) {
-                    bwe.update(maybe_records, now);
+                if let (Some(records), Some(bwe)) = (maybe_records, &mut self.bwe) {
+                    let mut report_rtt = None;
+                    let first = self.repair_route.map(|(first, _)| first);
+                    bwe.update(
+                        records.inspect(|record| {
+                            if first.is_some_and(|seq| record.seq() >= seq)
+                                && record.remote_recv_time().is_some()
+                                && let Some(rtt) = record.rtt()
+                            {
+                                report_rtt = Some(report_rtt.map_or(rtt, |min: Duration| min.min(rtt)));
+                            }
+                        }),
+                        now,
+                    );
+                    if let Some(rtt) = report_rtt {
+                        self.repair_rtt = Some((now, rtt));
+                    }
                 }
                 need_configure_pacer = true;
 
@@ -997,7 +1022,7 @@ impl Session {
                 let Some(stream) = self.streams.stream_tx(&fb.ssrc()) else {
                     continue;
                 };
-                stream.handle_rtcp(now, fb);
+                stream.handle_rtcp(now, fb, self.bounded_repair, repair_rtt);
             }
         }
 
@@ -1327,6 +1352,10 @@ impl Session {
             .min();
         let paused_at = self.paused_at();
         let send_stream_at = self.streams.send_stream();
+        let repair_at = self
+            .srtp_tx
+            .as_ref()
+            .and_then(|_| self.streams.repair_retry_at());
         let request_at = self.streams.pending_request();
 
         // Gives us built-in reason
@@ -1346,6 +1375,7 @@ impl Session {
             .soonest((packetize_at, Reason::Packetize))
             .soonest((paused_at, Reason::PauseCheck))
             .soonest((send_stream_at, Reason::SendStream))
+            .soonest((repair_at, Reason::SendStream))
             .soonest(bwe_at)
     }
 
@@ -1419,6 +1449,25 @@ impl Session {
             bwe.reset(init_bitrate);
             self.configure_pacer();
         }
+    }
+
+    pub(crate) fn mark_repair_route(&mut self, now: Instant, replace: bool) {
+        if self.bounded_repair && (replace || self.repair_route.is_none()) {
+            self.repair_route = Some((self.twcc.into(), now));
+            self.repair_rtt = None;
+        }
+    }
+
+    pub(crate) fn clear_repair_route(&mut self) {
+        self.repair_route = None;
+        self.repair_rtt = None;
+    }
+
+    fn current_repair_rtt(&self, now: Instant) -> Option<(Instant, Duration)> {
+        let (_, route_started_at) = self.repair_route?;
+        let (observed_at, rtt) = self.repair_rtt?;
+        (now.saturating_duration_since(observed_at) < Duration::from_secs(1))
+            .then_some((route_started_at, rtt))
     }
 
     pub fn reset_bounded_bwe_path(&mut self, now: Instant) {
@@ -1657,6 +1706,44 @@ mod tests {
         let mat = KeyingMaterial::new(&vec![0; profile.keying_material_len()]);
         session.set_keying_material(mat, crypto, profile, true);
         session
+    }
+
+    #[test]
+    fn repair_rtt_expires_and_cannot_follow_a_new_route() {
+        let start = Instant::now();
+        let config = RtcConfig::default()
+            .enable_bwe(Some(Bitrate::mbps(1)))
+            .set_bounded_bwe_probing(true);
+        let mut session = Session::new(&config);
+        session.mark_repair_route(start, true);
+        let sample_at = start + Duration::from_millis(40);
+        let rtt = Duration::from_millis(100);
+        session.repair_rtt = Some((sample_at, rtt));
+        assert_eq!(session.current_repair_rtt(sample_at), Some((start, rtt)));
+        assert!(
+            session
+                .current_repair_rtt(sample_at + Duration::from_secs(1))
+                .is_none()
+        );
+        let new_route = sample_at + Duration::from_millis(15);
+        session.mark_repair_route(new_route, true);
+        assert!(session.current_repair_rtt(new_route).is_none());
+        session.repair_rtt = Some((new_route, rtt));
+        assert_eq!(
+            session.current_repair_rtt(new_route),
+            Some((new_route, rtt))
+        );
+        // Repeated connected notifications preserve an established epoch.
+        session.mark_repair_route(new_route + Duration::from_millis(1), false);
+        assert_eq!(session.current_repair_rtt(new_route), Some((new_route, rtt)));
+        // A disconnected peer can recover without changing tuples.
+        session.clear_repair_route();
+        assert!(session.current_repair_rtt(new_route).is_none());
+        let reconnect = new_route + Duration::from_millis(2);
+        session.mark_repair_route(reconnect, false);
+        assert!(session.current_repair_rtt(reconnect).is_none());
+        session.repair_rtt = Some((reconnect, rtt));
+        assert_eq!(session.current_repair_rtt(reconnect), Some((reconnect, rtt)));
     }
 
     #[test]

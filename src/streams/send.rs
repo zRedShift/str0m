@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -42,6 +43,7 @@ const STARTUP_AUDIO_SR_INTERVAL: Duration = Duration::from_millis(1200);
 pub const DEFAULT_RTX_CACHE_DURATION: Duration = Duration::from_secs(3);
 
 pub const DEFAULT_RTX_RATIO_CAP: Option<f32> = Some(0.15f32);
+const RTX_RATIO_INTERVAL: Duration = Duration::from_millis(50);
 
 /// A recently sampled view of an outgoing stream's send queue.
 ///
@@ -141,8 +143,10 @@ pub struct StreamTx {
     /// Audio defaults to not being paced.
     unpaced: Option<bool>,
 
-    /// Scheduled resends due to NACK or spurious padding.
+    /// Scheduled resends due to NACK.
     resends: VecDeque<Resend>,
+    defer_repairs: bool,
+    resend_retry_at: Option<Instant>,
 
     /// Requested padding, that has not been turned into packets yet.
     padding: usize,
@@ -397,6 +401,8 @@ impl StreamTx {
             queue_info: None,
             unpaced: None,
             resends: VecDeque::new(),
+            defer_repairs: false,
+            resend_retry_at: None,
             padding: 0,
             blank_packet: RtpPacket::blank(),
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
@@ -486,6 +492,8 @@ impl StreamTx {
     ) {
         // Dump old cache to avoid having to deal with resizing logic inside the cache impl.
         self.rtx_cache = RtxCache::new(max_packets, max_age);
+        self.resends.clear();
+        self.resend_retry_at = None;
         if rtx_ratio_cap.is_some() {
             self.stats
                 .bytes_transmitted
@@ -807,7 +815,14 @@ impl StreamTx {
         }
 
         let seq_no = next.seq_no;
-        if next.kind == NextPacketKind::Regular {
+        let kind = next.kind;
+        if let NextPacketKind::Resend(original_seq_no) = kind
+            && self.defer_repairs
+            && !is_padding
+        {
+            self.rtx_cache.mark_repaired(original_seq_no, now);
+        }
+        if kind == NextPacketKind::Regular {
             self.last_sent_seq_no = seq_no;
             self.partial_rtp_timestamp = (!header.marker).then_some(header.timestamp);
             self.regular_rtp_polls += 1;
@@ -863,7 +878,7 @@ impl StreamTx {
         );
 
         let (value, ts) = self.rtx_ratio;
-        if now - ts < Duration::from_millis(50) {
+        if now - ts < RTX_RATIO_INTERVAL {
             // not worth re-evaluating, return the old value
             return value;
         }
@@ -889,20 +904,34 @@ impl StreamTx {
     }
 
     fn poll_packet_resend(&mut self, now: Instant) -> Option<NextPacket<'_>> {
-        if let Some(ratio_cap) = self.rtx_ratio_cap {
-            let ratio = self.rtx_ratio_downsampled(now);
-
-            // If we hit the cap, stop doing resends by clearing those we have queued.
-            if ratio > ratio_cap {
+        if self.resend_retry_at.is_some_and(|retry_at| now < retry_at) {
+            return None;
+        }
+        self.resend_retry_at = None;
+        if self.defer_repairs && !self.resends.is_empty() {
+            self.rtx_cache.remove_old_packets(now);
+        }
+        // Refresh the history even without NACKs. Primary sends append
+        // samples there on clean paths too.
+        if self.repair_ratio_limited(now) {
+            if self.defer_repairs {
+                // Keep useful requests until the next budget check. The pacer
+                // can continue serving primary media while repair is deferred.
+                self.resend_retry_at =
+                    (!self.resends.is_empty()).then_some(self.rtx_ratio.1 + RTX_RATIO_INTERVAL);
+            } else {
                 self.resends.clear();
-                return None;
             }
+            return None;
         }
 
         let seq_no = loop {
             let resend = self.resends.pop_front()?;
 
-            let pkt = self.rtx_cache.get_cached_packet_by_seq_no(resend.seq_no);
+            let pkt = match resend.ticket {
+                Some(ticket) => self.rtx_cache.take_queued_repair(resend.seq_no, ticket),
+                None => self.rtx_cache.get_cached_packet_by_seq_no(resend.seq_no),
+            };
 
             // The seq_no could simply be too old to exist in the buffer, in which
             // case we will not do a resend.
@@ -935,6 +964,11 @@ impl StreamTx {
             seq_no,
             pkt,
         })
+    }
+
+    fn repair_ratio_limited(&mut self, now: Instant) -> bool {
+        self.rtx_ratio_cap
+            .is_some_and(|cap| self.rtx_ratio_downsampled(now) > cap)
     }
 
     fn poll_packet_regular(&mut self, now: Instant) -> Option<NextPacket<'_>> {
@@ -1072,7 +1106,13 @@ impl StreamTx {
         self.pending_request_remb.take()
     }
 
-    pub(crate) fn handle_rtcp(&mut self, now: Instant, fb: RtcpFb) {
+    pub(crate) fn handle_rtcp(
+        &mut self,
+        now: Instant,
+        fb: RtcpFb,
+        bounded_repair: bool,
+        repair_rtt: Option<(Instant, Duration)>,
+    ) {
         use RtcpFb::*;
         match fb {
             ReceptionReport(r) => {
@@ -1091,7 +1131,8 @@ impl StreamTx {
             Nack(_, list) => {
                 self.stats.increase_nacks();
                 let entries = list.into_iter();
-                self.handle_nack(entries, now);
+                self.defer_repairs = bounded_repair && self.kind == Some(MediaKind::Video);
+                self.handle_nack(entries, now, repair_rtt);
             }
             Pli(_) => {
                 self.stats.increase_plis();
@@ -1113,23 +1154,34 @@ impl StreamTx {
         &mut self,
         entries: impl Iterator<Item = NackEntry>,
         now: Instant,
+        repair_rtt: Option<(Instant, Duration)>,
     ) -> Option<()> {
         // Turning NackEntry into SeqNo we need to know a SeqNo "close by" to lengthen the 16 bit
         // sequence number into the 64 bit we have in SeqNo.
         let seq_no = self.rtx_cache.last_cached_seq_no()?;
         let iter = entries.flat_map(|n| n.into_iter(seq_no));
 
-        // Schedule all resends. They will be handled on next poll_packet
+        if self.defer_repairs {
+            self.rtx_cache.remove_old_packets(now);
+        }
         for seq_no in iter {
-            let Some(packet) = self.rtx_cache.get_cached_packet_by_seq_no(seq_no) else {
-                // Packet was not available in RTX cache, it has probably expired.
+            let scheduled = if self.defer_repairs {
+                self.rtx_cache
+                    .queue_repair(seq_no, now, repair_rtt)
+                    .map(|(bytes, ticket)| (bytes, Some(ticket)))
+            } else {
+                self.rtx_cache
+                    .get_cached_packet_by_seq_no(seq_no)
+                    .map(|packet| (packet.payload.len(), None))
+            };
+            let Some((payload_size, ticket)) = scheduled else {
                 continue;
             };
-
             let resend = Resend {
                 seq_no,
                 queued_at: now,
-                payload_size: packet.payload.len(),
+                payload_size,
+                ticket,
             };
             self.resends.push_back(resend);
         }
@@ -1273,6 +1325,15 @@ impl StreamTx {
     }
 
     pub(crate) fn queue_state(&mut self, now: Instant) -> QueueState {
+        if self.resend_retry_at.is_some_and(|retry_at| now >= retry_at) {
+            self.rtx_cache.remove_old_packets(now);
+            self.resends.retain(|resend| match resend.ticket {
+                Some(ticket) => self.rtx_cache.queued_repair_size(resend.seq_no, ticket).is_some(),
+                None => self.rtx_cache.get_cached_packet_by_seq_no(resend.seq_no).is_some(),
+            });
+            self.resend_retry_at = (!self.resends.is_empty() && self.repair_ratio_limited(now))
+                .then_some(self.rtx_ratio.1 + RTX_RATIO_INTERVAL);
+        }
         // The unpaced flag is set to a default value on first handle_timeout. The
         // default is to not pace audio. We unwrap default to "true" here to not
         // apply any pacing until we know what kind of content we are sending.
@@ -1301,26 +1362,31 @@ impl StreamTx {
         }
     }
 
-    fn queue_state_resend(&self, now: Instant) -> Option<QueueSnapshot> {
-        if self.resends.is_empty() {
+    fn queue_state_resend(&mut self, now: Instant) -> Option<QueueSnapshot> {
+        if self.resends.is_empty() || self.resend_retry_at.is_some() {
             return None;
         }
 
-        // Outstanding resends
-        let mut snapshot = self
-            .resends
-            .iter()
-            .fold(QueueSnapshot::default(), |mut snapshot, r| {
-                snapshot.total_queue_time_origin += now.duration_since(r.queued_at);
-                snapshot.byte_size += r.payload_size;
-                snapshot.packet_count += 1;
-                snapshot.first_unsent = snapshot
-                    .first_unsent
-                    .map(|i| i.min(r.queued_at))
-                    .or(Some(r.queued_at));
-
-                snapshot
-            });
+        let mut snapshot = QueueSnapshot::default();
+        self.resends.retain(|resend| {
+            let bytes = match resend.ticket {
+                Some(ticket) => match self.rtx_cache.queued_repair_size(resend.seq_no, ticket) {
+                    Some(bytes) => bytes,
+                    None => return false,
+                },
+                None => resend.payload_size,
+            };
+            snapshot.total_queue_time_origin += now.duration_since(resend.queued_at);
+            snapshot.byte_size += bytes;
+            snapshot.packet_count += 1;
+            snapshot.first_unsent = Some(
+                snapshot.first_unsent.map_or(resend.queued_at, |at| at.min(resend.queued_at)),
+            );
+            true
+        });
+        if snapshot.packet_count == 0 {
+            return None;
+        }
         snapshot.created_at = now;
         snapshot.update_priority(QueuePriority::Media);
 
@@ -1375,6 +1441,10 @@ impl StreamTx {
 
     pub(crate) fn need_timeout(&self) -> bool {
         self.send_queue.need_timeout()
+    }
+
+    pub(crate) fn resend_retry_at(&self) -> Option<Instant> {
+        self.resend_retry_at
     }
 
     pub(crate) fn handle_timeout<'a>(
@@ -1439,6 +1509,7 @@ impl StreamTx {
         self.queue_info = None;
         self.rtx_cache.clear();
         self.resends.clear();
+        self.resend_retry_at = None;
         self.padding = 0;
     }
 
@@ -1504,6 +1575,7 @@ struct Resend {
     seq_no: SeqNo,
     queued_at: Instant,
     payload_size: usize,
+    ticket: Option<NonZeroU64>,
 }
 
 #[cfg(test)]
@@ -1662,6 +1734,129 @@ mod test {
     }
 
     #[test]
+    fn repair_history_expires_even_on_a_clean_stream() {
+        let start = Instant::now();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(43.into()),
+            MidRid("v".into(), None),
+            false,
+            1200,
+        );
+        stream
+            .stats
+            .bytes_transmitted
+            .as_mut()
+            .unwrap()
+            .push(start, 500);
+        assert!(
+            stream
+                .poll_packet_resend(start + Duration::from_secs(2))
+                .is_none()
+        );
+        assert_eq!(stream.stats.bytes_transmitted.as_ref().unwrap().sum(), 0);
+    }
+
+    #[test]
+    fn rtx_padding_does_not_suppress_a_nack() {
+        let start = Instant::now();
+        let mut stream = StreamTx::new(
+            42.into(),
+            Some(43.into()),
+            MidRid("v".into(), None),
+            false,
+            1200,
+        );
+        stream.defer_repairs = true;
+        let codecs = CodecConfig::new_with_defaults();
+        let payload = codecs
+            .params()
+            .iter()
+            .find(|p| p.resend().is_some())
+            .unwrap();
+        let mut packet = RtpPacket::blank();
+        packet.header.payload_type = payload.pt();
+        packet.seq_no = 44.into();
+        packet.nackable = true;
+        packet.payload = vec![1; 100].into();
+        stream.rtx_cache.cache_sent_packet(packet, start);
+        stream.pt_for_padding = Some(payload.pt());
+        stream.generate_padding(150);
+        let at = start + Duration::from_millis(10);
+        let receipt = stream
+            .poll_packet(
+                at,
+                &ExtensionMap::standard(),
+                None,
+                codecs.params(),
+                &mut vec![],
+            )
+            .unwrap();
+        assert!(receipt.is_padding);
+        assert!(
+            !receipt.header.has_padding,
+            "the probe repurposed a cached packet"
+        );
+        assert_eq!(receipt.header.ssrc, 43.into());
+        let missing = NackEntry { pid: 44, blp: 0 };
+        stream.handle_nack(
+            [missing].into_iter(),
+            at,
+            Some((start, Duration::from_millis(100))),
+        );
+        assert_eq!(stream.resends.len(), 1);
+    }
+
+    #[test]
+    fn ratio_limited_video_repair_stays_queued_and_expires_without_primary_traffic() {
+        let start = Instant::now();
+        for bounded in [false, true] {
+            let mut stream = StreamTx::new(
+                42.into(),
+                Some(43.into()),
+                MidRid("v".into(), None),
+                false,
+                1200,
+            );
+            stream.defer_repairs = bounded;
+            let mut packet = RtpPacket::blank();
+            packet.seq_no = 44.into();
+            packet.nackable = true;
+            packet.payload = vec![1; 100].into();
+            stream.rtx_cache.cache_sent_packet(packet, start);
+            let missing = NackEntry { pid: 44, blp: 0 };
+            stream.handle_nack([missing, missing].into_iter(), start, None);
+            assert_eq!(stream.resends.len(), if bounded { 1 } else { 2 });
+            stream.rtx_ratio = (1.0, start);
+            assert!(stream.poll_packet_resend(start).is_none());
+            assert_eq!(stream.resends.len(), usize::from(bounded));
+            assert_eq!(
+                stream.resend_retry_at(),
+                bounded.then_some(start + RTX_RATIO_INTERVAL)
+            );
+            assert_eq!(stream.queue_state(start).snapshot.packet_count, 0);
+
+            if bounded {
+                let retry_at = start + RTX_RATIO_INTERVAL;
+                assert_eq!(stream.queue_state(retry_at).snapshot.packet_count, 1);
+                assert!(stream.poll_packet_resend(retry_at).is_some());
+                stream.handle_nack([missing].into_iter(), retry_at, None);
+                stream.rtx_ratio = (1.0, retry_at);
+                assert!(stream.poll_packet_resend(retry_at).is_none());
+                assert_eq!(
+                    stream
+                        .queue_state(start + DEFAULT_RTX_CACHE_DURATION + RTX_RATIO_INTERVAL)
+                        .snapshot
+                        .packet_count,
+                    0
+                );
+                assert!(stream.resends.is_empty());
+                assert_eq!(stream.resend_retry_at(), None);
+            }
+        }
+    }
+
+    #[test]
     fn queue_info_is_cached_on_queue_state_update() {
         let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
 
@@ -1673,6 +1868,7 @@ mod test {
             seq_no: 7.into(),
             queued_at: first_unsent,
             payload_size: 123,
+            ticket: None,
         });
         stream.queue_state(now);
 
@@ -1684,6 +1880,22 @@ mod test {
 
         stream.reset_buffers();
         assert!(stream.queue_info().is_none());
+    }
+
+    #[test]
+    fn resend_queue_excludes_evicted_tickets() {
+        let mut stream = StreamTx::new(42.into(), None, MidRid(Mid::from("0"), None), false, 1200);
+        let now = Instant::now();
+        stream.resends.push_back(Resend {
+            seq_no: 7.into(),
+            queued_at: now,
+            payload_size: 900,
+            ticket: Some(NonZeroU64::MIN),
+        });
+        let snapshot = stream.queue_state(now).snapshot;
+        assert_eq!(snapshot.packet_count, 0);
+        assert_eq!(snapshot.byte_size, 0);
+        assert!(stream.resends.is_empty());
     }
 
     #[test]

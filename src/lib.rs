@@ -1664,11 +1664,14 @@ impl Rtc {
         while let Some(e) = self.ice.poll_event() {
             match e {
                 IceAgentEvent::IceRestart(_) => {
-                    //
+                    self.session.clear_repair_route();
                 }
                 IceAgentEvent::IceConnectionStateChange(v) => {
                     if matches!(v, IceConnectionState::Disconnected) {
+                        self.session.clear_repair_route();
                         self.session.reset_bounded_bwe_path(self.last_now);
+                    } else if v.is_connected() && self.send_addr.is_some() {
+                        self.session.mark_repair_route(self.last_now, false);
                     }
                     return Ok(Some(Output::Event(Event::IceConnectionStateChange(v))));
                 }
@@ -1684,12 +1687,15 @@ impl Rtc {
                     source,
                     destination,
                 } => {
-                    if self.send_addr.as_ref().is_some_and(|previous| {
+                    self.session.mark_repair_route(self.last_now, true);
+                    if self.send_addr.as_ref().is_none_or(|previous| {
                         previous.proto != proto
                             || previous.source != source
                             || previous.destination != destination
                     }) {
-                        self.session.reset_bounded_bwe_path(self.last_now);
+                        if self.send_addr.is_some() {
+                            self.session.reset_bounded_bwe_path(self.last_now);
+                        }
                     }
                     debug!(
                         "ICE nominated send from: {:?} to: {:?} with protocol {:?}",

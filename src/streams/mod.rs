@@ -418,6 +418,13 @@ impl Streams {
         }
     }
 
+    pub(crate) fn repair_retry_at(&self) -> Option<Instant> {
+        self.streams_tx
+            .values()
+            .filter_map(StreamTx::resend_retry_at)
+            .min()
+    }
+
     pub(crate) fn pending_request(&self) -> Option<Instant> {
         if self.streams_rx.values().any(|s| s.has_pending_request()) {
             Some(already_happened())
