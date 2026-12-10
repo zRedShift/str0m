@@ -84,6 +84,7 @@ struct ProbeEstimatorState {
     total_bytes: DataSize,
     /// Number of packets included in this probe (received packets only).
     packet_count: usize,
+    recovery_packets_sent: Option<usize>,
 }
 
 impl ProbeEstimator {
@@ -182,7 +183,7 @@ impl ProbeEstimator {
     /// The probe will continue collecting feedback during a cluster history
     /// period after the probe is finished. This period must be shorter than
     /// the time between probe clusters to avoid overlap.
-    pub fn end_probe(&mut self, now: Instant, cluster_id: TwccClusterId) {
+    pub fn end_probe(&mut self, now: Instant, cluster_id: TwccClusterId, sent_packets: usize) {
         let maybe_state = self
             .states
             .iter_mut()
@@ -192,7 +193,7 @@ impl ProbeEstimator {
             return;
         };
 
-        state.end_probe(now);
+        state.end_probe(now, sent_packets);
     }
 
     pub fn poll_timeout(&self) -> Instant {
@@ -229,6 +230,10 @@ impl ProbeEstimator {
     pub fn clear_probes(&mut self) {
         self.states.clear();
     }
+
+    pub(crate) fn cancel_probe(&mut self, cluster: TwccClusterId) {
+        self.states.retain(|state| state.config.cluster() != cluster);
+    }
 }
 
 impl ProbeEstimatorState {
@@ -245,6 +250,7 @@ impl ProbeEstimatorState {
             size_first_receive: DataSize::ZERO,
             total_bytes: DataSize::ZERO,
             packet_count: 0,
+            recovery_packets_sent: None,
         }
     }
 
@@ -256,6 +262,13 @@ impl ProbeEstimatorState {
 
         let packet_size = DataSize::from(record.size());
         let send_time = record.local_send_time();
+        if self.config.is_recovery_probe()
+            && !record.local_recv_time()
+                .and_then(|feedback| feedback.checked_duration_since(self.created_at))
+                .is_some_and(|age| age <= crate::bwe_::BOUNDED_PROBE_FEEDBACK_AGE)
+        {
+            return false;
+        }
 
         // Track min/max send time among included packets.
         let first = self.first_send_time.get_or_insert(send_time);
@@ -284,6 +297,9 @@ impl ProbeEstimatorState {
     }
 
     fn calculate_bitrate(&self) -> Option<(ProbeClusterConfig, Bitrate)> {
+        if self.config.is_recovery_probe() && self.recovery_packets_sent != Some(self.packet_count) {
+            return None;
+        }
         let result = self.do_calculate_bitrate();
 
         let ProbeResult::Estimate(bitrate) = result else {
@@ -395,8 +411,11 @@ impl ProbeEstimatorState {
         ProbeResult::Estimate(estimate)
     }
 
-    fn end_probe(&mut self, now: Instant) {
+    fn end_probe(&mut self, now: Instant, sent_packets: usize) {
         self.finalize_at = now + Duration::from_secs(1);
+        if self.config.is_recovery_probe() {
+            self.recovery_packets_sent = Some(sent_packets);
+        }
     }
 }
 
@@ -489,7 +508,7 @@ mod test {
         assert_eq!(estimator.poll_timeout(), not_happening());
 
         // End probe with 1 second cluster history retention
-        estimator.end_probe(now, config.cluster());
+        estimator.end_probe(now, config.cluster(), 0);
         let timeout = estimator.poll_timeout();
         assert!(
             timeout > now && timeout <= now + Duration::from_secs(1),

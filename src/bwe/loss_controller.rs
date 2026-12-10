@@ -172,6 +172,11 @@ impl LossController {
         self.current_estimate.loss_limited_bandwidth = bandwidth_estimate;
     }
 
+    pub(crate) fn holds_recovery(&self) -> bool {
+        self.state == LossControllerState::Decreasing
+            && self.last_hold_info.timestamp > self.last_send_time_most_recent_observation
+    }
+
     /// Update the acknowledged bitrate based on TWCC feedback.
     pub fn set_acknowledged_bitrate(&mut self, acknowledged_bitrate: Bitrate) {
         self.acknowledged_bitrate = acknowledged_bitrate;
@@ -329,10 +334,7 @@ impl LossController {
         let loss_limited_bandwidth = best_candidate.loss_limited_bandwidth;
 
         // HOLD check (WebRTC lines 321-334): If in Decreasing state and HOLD timer active, cap at HOLD rate
-        if self.state == LossControllerState::Decreasing
-            && self.last_hold_info.timestamp > self.last_send_time_most_recent_observation
-            && loss_limited_bandwidth < self.delay_based_estimate
-        {
+        if self.holds_recovery() && loss_limited_bandwidth < self.delay_based_estimate {
             // During HOLD period, cap estimate at HOLD rate
             self.current_estimate = best_candidate;
             self.current_estimate.loss_limited_bandwidth =

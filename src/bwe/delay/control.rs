@@ -144,6 +144,13 @@ impl DelayController {
         self.last_estimate
     }
 
+    pub(crate) fn apply_probe_rate(&mut self, bitrate: Bitrate, now: Instant) {
+        self.rate_control.set_probe_result(bitrate, now);
+        let estimated_rate = self.rate_control.estimated_bitrate();
+        log_bitrate_estimate!(estimated_rate.as_f64());
+        self.last_estimate = Some(estimated_rate);
+    }
+
     /// Whether the delay-based detector currently signals overuse.
     ///
     /// This is useful for gating behaviors (like probing) that would otherwise
@@ -199,11 +206,7 @@ impl DelayController {
         // decreases caused by the probe itself (probes cause temporary queuing delay).
 
         if let Some(probe_rate) = probe_bitrate {
-            // Apply probe result directly, bypassing delay-based updates
-            self.rate_control.set_probe_result(probe_rate, now);
-            let estimated_rate = self.rate_control.estimated_bitrate();
-            log_bitrate_estimate!(estimated_rate.as_f64());
-            self.last_estimate = Some(estimated_rate);
+            self.apply_probe_rate(probe_rate, now);
         } else if let Some(observed_bitrate) = observed_bitrate {
             // No probe result, apply normal delay-based rate control
             self.rate_control

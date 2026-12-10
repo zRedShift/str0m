@@ -1,7 +1,8 @@
 //! Bandwidth estimation.
 
 use crate::poll::RtcMut;
-use crate::{Rtc, rtp_::Mid};
+use crate::{Rtc, rtp_::{Mid, Pt}};
+use std::time::Instant;
 
 pub use crate::rtp_::Bitrate;
 
@@ -88,6 +89,37 @@ impl<'a> Bwe<'a> {
         m.session.set_bwe_bitrate(minimum, desired);
         // Reconfiguring BWE only re-arms the estimator/pacer timers; any probing
         // padding is produced later from the timeout path, so no event is queued.
+        m.no_events();
+    }
+
+    /// Attempt one paced recovery measurement on the specified outbound video.
+    ///
+    /// This uses the ordinary pacer and leaves its startup rate and bitrate
+    /// allocation unchanged. Admission requires fresh primary video TWCC
+    /// feedback for sends after `not_before`. Attempts are rate-limited per
+    /// route and only apply when automatic probing has no configured target.
+    pub fn request_video_recovery_probe(
+        &mut self,
+        mid: Mid,
+        pt: Pt,
+        ceiling: Bitrate,
+        not_before: Instant,
+        now: Instant,
+    ) -> bool {
+        if !self.0.has_current_egress_nomination() {
+            return false;
+        }
+        let mut m = self.0.mutate();
+        let started = m.session.request_video_recovery_probe(mid, pt, ceiling, not_before, now);
+        m.no_events();
+        started
+    }
+
+    /// Cancel the outstanding recovery measurement and remove its raise
+    /// authority when the application ends or changes the video scope.
+    pub fn cancel_video_recovery_probe(&mut self) {
+        let mut m = self.0.mutate();
+        m.session.cancel_video_recovery_probe();
         m.no_events();
     }
 

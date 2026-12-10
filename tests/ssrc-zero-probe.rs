@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::media::{Direction, MediaKind};
 use str0m::rtp::{ExtensionMap, RawPacket, RtpWrite};
-use str0m::{Event, Rtc, RtcError};
+use str0m::{EgressEstimateEvidence, Event, Rtc, RtcError};
 
 mod common;
 use common::{TestRtc, connect_l_r_with_rtc, init_crypto_default, progress};
@@ -394,6 +394,98 @@ fn probes_continue_while_sending_only_audio() -> Result<(), RtcError> {
 }
 
 #[test]
+fn legacy_recovery_requires_current_video_and_carries_measured_headroom() -> Result<(), RtcError> {
+    legacy_recovery_revocation(false)
+}
+
+#[test]
+fn legacy_recovery_withdraws_headroom_on_selected_video_pli() -> Result<(), RtcError> {
+    legacy_recovery_revocation(true)
+}
+
+fn legacy_recovery_revocation(request_keyframe: bool) -> Result<(), RtcError> {
+    let (mut l, mut r) = connected_peers();
+    r.direct_api().enable_twcc_feedback();
+    let audio = "aud".into();
+    let video = "vid".into();
+    for (mid, kind) in [(audio, MediaKind::Audio), (video, MediaKind::Video)] {
+        l.direct_api().declare_media(mid, kind);
+        r.direct_api().declare_media(mid, kind);
+    }
+    let audio_ssrc = 4242.into();
+    let video_ssrc = 4243.into();
+    l.direct_api().declare_stream_tx(audio_ssrc, None, audio, None);
+    l.direct_api().declare_stream_tx(video_ssrc, None, video, None);
+    let audio_pt = l.params_opus().pt();
+    let video_pt = l.params_vp8().pt();
+    let start = l.last;
+    for seq in 1..=10u64 {
+        let now = l.last;
+        l.direct_api().stream_tx(&audio_ssrc).unwrap().write_rtp(RtpWrite::new(
+            audio_pt, seq.into(), seq as u32 * 960, now, vec![1; 80],
+        ));
+        run(&mut l, &mut r, Duration::from_millis(20))?;
+    }
+    assert_eq!(probes(&l), 0);
+    let now = l.last;
+    assert!(!l.bwe().request_video_recovery_probe(video, video_pt, Bitrate::mbps(2), start, now));
+    assert!(!l.bwe().request_video_recovery_probe(audio, audio_pt, Bitrate::mbps(2), start, now));
+    for seq in 1..=10u64 {
+        let now = l.last;
+        l.direct_api().stream_tx(&video_ssrc).unwrap().write_rtp(RtpWrite::new(
+            video_pt, seq.into(), seq as u32 * 3_000, now, vec![1; 200],
+        ));
+        run(&mut l, &mut r, Duration::from_millis(35))?;
+    }
+    let now = l.last;
+    assert_eq!(probes(&l), 0, "legacy must not initiate startup probes");
+    assert!(!l.bwe().request_video_recovery_probe(video, video_pt, Bitrate::mbps(2), now, now));
+    assert!(!l.bwe().request_video_recovery_probe(video, audio_pt, Bitrate::mbps(2), start, now));
+    assert!(l.bwe().request_video_recovery_probe(video, video_pt, Bitrate::mbps(2), start, now));
+    assert!(!l.bwe().request_video_recovery_probe(video, video_pt, Bitrate::mbps(2), start, now));
+    run(&mut l, &mut r, Duration::from_millis(400))?;
+    assert!(probes(&l) >= 5, "selected recovery cluster was not transmitted");
+    assert!(r.events.iter().any(|(_, event)| matches!(event,
+        Event::RawPacket(packet) if matches!(packet.as_ref(), RawPacket::RtpRx(header, _)
+            if *header.ssrc == 0 && header.ext_vals.mid == Some(video) && header.payload_type == video_pt)
+    )));
+    assert!(!l.current_video_egress_evidence(l.last, start, video).is_some_and(|sample| {
+        sample.evidence == EgressEstimateEvidence::ProbeHeadroom
+    }), "padding feedback must wait for a new selected primary ACK");
+    let now = l.last;
+    l.direct_api().stream_tx(&video_ssrc).unwrap().write_rtp(RtpWrite::new(
+        video_pt, 11u64.into(), 33_000, now, vec![1; 200],
+    ));
+    run(&mut l, &mut r, Duration::from_millis(100))?;
+    let now = l.last;
+    let measured = l.current_video_egress_evidence(now, start, video).unwrap();
+    assert_eq!(measured.evidence, EgressEstimateEvidence::ProbeHeadroom);
+    if request_keyframe {
+        let receiver = 7642.into();
+        r.direct_api().send_pli_feedback(receiver, audio_ssrc);
+        run(&mut l, &mut r, Duration::from_millis(100))?;
+        assert!(l.current_video_egress_evidence(l.last, start, video).is_some_and(|sample| {
+            sample.evidence == EgressEstimateEvidence::ProbeHeadroom
+        }), "feedback for another MID must not revoke the video proof");
+
+        r.direct_api().send_pli_feedback(receiver, video_ssrc);
+        run(&mut l, &mut r, Duration::from_millis(100))?;
+        assert!(l.events.iter().any(|(_, event)| matches!(
+            event, Event::KeyframeRequest(request) if request.mid == video
+        )));
+    } else {
+        l.bwe().cancel_video_recovery_probe();
+    }
+    let now = l.last;
+    assert!(!l.current_video_egress_evidence(now, start, video).is_some_and(|sample| {
+        sample.evidence == EgressEstimateEvidence::ProbeHeadroom
+    }));
+    assert!(!l.bwe().request_video_recovery_probe(video, video_pt, Bitrate::mbps(2), start, now),
+        "cancel must preserve the route's probe cooldown");
+    Ok(())
+}
+
+#[test]
 fn renegotiating_inactive_signals_probe_state_transitions() -> Result<(), RtcError> {
     let (mut l, mut r) = peers(true);
     let mut change = l.sdp_api();
@@ -581,6 +673,15 @@ fn assert_no_twcc_estimates(rtc: &TestRtc) {
 }
 
 fn peers(feedback: bool) -> (TestRtc, TestRtc) {
+    let (mut l, mut r) = connected_peers();
+    l.bwe().set_bitrate(Bitrate::ZERO, Bitrate::mbps(2));
+    if feedback {
+        r.direct_api().enable_twcc_feedback();
+    }
+    (l, r)
+}
+
+fn connected_peers() -> (TestRtc, TestRtc) {
     common::init_log();
     init_crypto_default();
     let now = Instant::now();
@@ -596,10 +697,6 @@ fn peers(feedback: bool) -> (TestRtc, TestRtc) {
     let (mut l, mut r) = connect_l_r_with_rtc(l, r);
     l.set_forced_time_advance(Duration::from_micros(100));
     r.set_forced_time_advance(Duration::from_micros(100));
-    l.bwe().set_bitrate(Bitrate::ZERO, Bitrate::mbps(2));
-    if feedback {
-        r.direct_api().enable_twcc_feedback();
-    }
     (l, r)
 }
 

@@ -244,6 +244,10 @@ impl ProbeControl {
 
         // Probing is disabled until first packet sent and padding queue exists.
         if !self.enabled {
+            #[cfg(feature = "_internal_test_exports")]
+            if self.bounded {
+                tracing::trace!(target: "str0m::bwe::probe_gate", gate = "disabled", "bounded probe deferred");
+            }
             return None;
         }
 
@@ -266,6 +270,10 @@ impl ProbeControl {
 
         // Can't probe in certain bandwidth-limited states.
         if !self.can_probe(estimate) {
+            #[cfg(feature = "_internal_test_exports")]
+            if self.bounded {
+                tracing::trace!(target: "str0m::bwe::probe_gate", gate = "limited", ?estimate, "bounded probe deferred");
+            }
             return None;
         }
         if self.bounded {
@@ -327,7 +335,12 @@ impl ProbeControl {
         let (due, scale) = if let Some(due) = fast_probe {
             (due, 1.5)
         } else {
-            let mut due = self.alr_start? + MIN_TIME_BETWEEN_ALR_PROBES;
+            let Some(alr_start) = self.alr_start else {
+                #[cfg(feature = "_internal_test_exports")]
+                tracing::trace!(target: "str0m::bwe::probe_gate", gate = "no_alr", ?estimate, ?desired, "bounded probe deferred");
+                return None;
+            };
+            let mut due = alr_start + MIN_TIME_BETWEEN_ALR_PROBES;
             if let Some(last) = self.last_probe {
                 let grew = last
                     .was_estimate
@@ -343,10 +356,14 @@ impl ProbeControl {
         };
         let target = (estimate * scale).min(desired);
         if target <= estimate * 1.10 {
+            #[cfg(feature = "_internal_test_exports")]
+            tracing::trace!(target: "str0m::bwe::probe_gate", gate = "no_room", ?estimate, ?desired, "bounded probe deferred");
             self.bounded_confirmed_at = None;
             return None;
         }
         if now < due {
+            #[cfg(feature = "_internal_test_exports")]
+            tracing::trace!(target: "str0m::bwe::probe_gate", gate = "cooldown", wait_ms = ?(due - now).as_millis(), "bounded probe deferred");
             self.next_timeout = due;
             return None;
         }

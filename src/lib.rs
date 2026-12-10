@@ -1673,15 +1673,15 @@ impl Rtc {
                     self.session.clear_fallback_remb(self.last_now);
                 }
                 IceAgentEvent::IceConnectionStateChange(v) => {
-                    if !v.is_connected() {
+                    if v.is_connected() {
+                        if self.send_addr.is_some() {
+                            self.session.mark_repair_route(self.last_now, false);
+                        }
+                    } else {
                         self.session.clear_egress_observation();
-                    }
-                    if matches!(v, IceConnectionState::Disconnected) {
-                        self.session.clear_repair_route();
-                        self.session.reset_bounded_bwe_path(self.last_now);
-                    } else if v.is_connected() && self.send_addr.is_some() {
-                        self.session.mark_repair_route(self.last_now, false);
-                    } else if !v.is_connected() {
+                        if v.is_disconnected() {
+                            self.session.clear_repair_route();
+                        }
                         self.session.clear_fallback_remb(self.last_now);
                     }
                     return Ok(Some(Output::Event(Event::IceConnectionStateChange(v))));
@@ -1698,15 +1698,32 @@ impl Rtc {
                     source,
                     destination,
                 } => {
-                    self.session.mark_repair_route(self.last_now, true);
-                    self.session.clear_fallback_remb(self.last_now);
-                    if self.send_addr.as_ref().is_none_or(|previous| {
+                    let generation =
+                        self.ice
+                            .nominated_send_route_generation(proto, source, destination);
+                    let tuple_changed = self.send_addr.as_ref().is_none_or(|previous| {
                         previous.proto != proto
                             || previous.source != source
                             || previous.destination != destination
-                    }) {
-                        if self.send_addr.is_some() {
-                            self.session.reset_bounded_bwe_path(self.last_now);
+                    });
+                    if tuple_changed {
+                        self.session.mark_new_egress_route(self.last_now);
+                        if generation.is_none() {
+                            self.session.clear_egress_observation();
+                        }
+                    } else {
+                        self.session.mark_repair_route(self.last_now, true);
+                        self.session.clear_fallback_remb(self.last_now);
+                        if generation.is_none() {
+                            self.session.clear_egress_observation();
+                        } else if self
+                            .send_addr
+                            .as_ref()
+                            .and_then(|s| s.nomination_generation)
+                            != generation
+                            || self.session.egress_route_epoch().is_none()
+                        {
+                            self.session.start_egress_observation(self.last_now);
                         }
                     }
                     debug!(
@@ -1715,27 +1732,11 @@ impl Rtc {
                         Pii(destination),
                         proto,
                     );
-                    let nomination_generation =
-                        self.ice
-                            .nominated_send_route_generation(proto, source, destination);
-                    if nomination_generation.is_some() {
-                        if self
-                            .send_addr
-                            .as_ref()
-                            .and_then(|send| send.nomination_generation)
-                            != nomination_generation
-                            || self.session.egress_route_epoch().is_none()
-                        {
-                            self.session.start_egress_observation(self.last_now);
-                        }
-                    } else {
-                        self.session.clear_egress_observation();
-                    }
                     self.send_addr = Some(SendAddr {
                         proto,
                         source,
                         destination,
-                        nomination_generation,
+                        nomination_generation: generation,
                     });
                 }
             }
@@ -2345,6 +2346,24 @@ impl Rtc {
             })
     }
 
+    /// Check whether a recovery probe can start on this video section now.
+    ///
+    /// The check does not schedule traffic. A relay can use it to start
+    /// measurements together for viewers that share a source.
+    pub fn can_request_video_recovery_probe(
+        &self,
+        mid: Mid,
+        pt: Pt,
+        ceiling: Bitrate,
+        not_before: Instant,
+        now: Instant,
+    ) -> bool {
+        self.has_current_egress_nomination()
+            && self
+                .session
+                .can_request_video_recovery_probe(mid, pt, ceiling, not_before, now)
+    }
+
     /// Identify the currently installed live ICE sending nomination.
     pub fn egress_route_epoch(&self) -> Option<u64> {
         self.has_current_egress_nomination()
@@ -2364,6 +2383,23 @@ impl Rtc {
         self.has_current_egress_nomination()
             .then(|| self.session.current_egress_feedback(now, not_before))
             .flatten()
+    }
+
+    /// Return the last qualifying current-route video budget after tracked
+    /// audio and RTX costs, in RTP body units. Requires one outgoing video
+    /// media line and new primary feedback for a packet sent after admission.
+    /// Polling the accessor does not refresh the observation's lifetime.
+    pub fn current_video_egress_budget(
+        &self,
+        now: Instant,
+        not_before: Instant,
+        primary_mid: Mid,
+    ) -> Option<VideoEgressBudget> {
+        if !self.has_current_egress_nomination() {
+            return None;
+        }
+        self.session
+            .current_video_egress_budget(now, not_before, primary_mid)
     }
 
     /// Observe the sole outgoing video's last serialized primary scope.

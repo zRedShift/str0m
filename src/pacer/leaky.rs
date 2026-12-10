@@ -8,6 +8,7 @@ use crate::Reason;
 use crate::bwe_::ProbeClusterConfig;
 use crate::bwe_::ProbeClusterState;
 use crate::bwe_::{log_pacer_media_debt, log_pacer_padding_debt};
+use crate::media::MID_PROBE;
 use crate::pacer::PacerReason;
 use crate::rtp_::{Bitrate, DataSize, MidRid, TwccClusterId};
 use crate::util::Soonest;
@@ -50,7 +51,7 @@ pub struct LeakyBucketPacer {
     /// Queue of probe clusters waiting to be executed
     probe_queue: VecDeque<ProbeClusterState>,
     /// Last completed probe cluster (to be consumed by check_probe_complete)
-    completed_probe: Option<TwccClusterId>,
+    completed_probe: Option<(TwccClusterId, usize)>,
     /// Gates poll_queue() until handle_timeout() is called after packet emission.
     needs_timeout_before_next_poll: bool,
 }
@@ -101,6 +102,24 @@ impl Pacer for LeakyBucketPacer {
         self.clear_debt(elapsed);
         self.maybe_update_adjusted_bitrate(now);
 
+        // Freshly queued unpaced media can overtake a queue selected on an
+        // earlier timeout, including the first video packet or probe padding.
+        let unpaced = self
+            .queue_states
+            .iter()
+            .filter(|q| q.unpaced)
+            .filter_map(|q| {
+                q.snapshot
+                    .first_unsent
+                    .map(|queued_at| (queued_at, q.midrid))
+            })
+            .min_by_key(|(queued_at, _)| *queued_at);
+        if let Some((queued_at, midrid)) = unpaced {
+            self.next_poll_queue = (queued_at <= now).then_some(midrid);
+            self.next_poll_time = Some((queued_at, PacerReason::Unpaced));
+            return None;
+        }
+
         if let Some(request) = self.maybe_create_padding_request(now) {
             self.next_poll_queue = Some(request.midrid);
             return Some(request);
@@ -138,12 +157,14 @@ impl Pacer for LeakyBucketPacer {
         self.request_immediate_timeout();
 
         // Capture the cluster ID at poll time, before register_send() might clear it
-        let cluster_id = self.active_cluster();
+        let cluster_id = self.probe_queue.front()
+            .filter(|probe| belongs_to_probe(probe.config(), next))
+            .map(|probe| probe.config().cluster());
 
         Some((next, cluster_id))
     }
 
-    fn register_send(&mut self, now: Instant, packet_size: DataSize, _from: MidRid) {
+    fn register_send(&mut self, now: Instant, packet_size: DataSize, from: MidRid) {
         self.last_emitted = Some(now);
 
         self.media_debt += packet_size;
@@ -155,15 +176,21 @@ impl Pacer for LeakyBucketPacer {
 
         // Update active probe state to track this packet
         // This ensures probe timing advances correctly even when sending media packets
-        if let Some(probe) = self.probe_queue.front_mut() {
+        if let Some(probe) = self.probe_queue.front_mut()
+            && belongs_to_probe(probe.config(), from)
+        {
             probe.record_packet(now, packet_size);
         }
 
         // Check if probe is complete and store it for later retrieval
-        if let Some(cluster_id) = self.check_probe_complete_internal(now) {
-            self.completed_probe = Some(cluster_id);
+        if let Some(completed) = self.check_probe_complete_internal(now) {
+            self.completed_probe = Some(completed);
         }
     }
+}
+
+fn belongs_to_probe(probe: &ProbeClusterConfig, queue: MidRid) -> bool {
+    !probe.is_recovery_probe() || queue.mid() == MID_PROBE
 }
 
 impl LeakyBucketPacer {
@@ -224,7 +251,7 @@ impl LeakyBucketPacer {
     }
 
     /// Check if the active probe is complete and should be finished.
-    pub(crate) fn check_probe_complete(&mut self, now: Instant) -> Option<TwccClusterId> {
+    pub(crate) fn check_probe_complete(&mut self, now: Instant) -> Option<(TwccClusterId, usize)> {
         // Check if we have a completed probe from a previous call
         if let Some(cluster_id) = self.completed_probe.take() {
             return Some(cluster_id);
@@ -235,13 +262,13 @@ impl LeakyBucketPacer {
     }
 
     /// Internal method to check if probe is complete (doesn't consume completed_probe)
-    fn check_probe_complete_internal(&mut self, now: Instant) -> Option<TwccClusterId> {
+    fn check_probe_complete_internal(&mut self, now: Instant) -> Option<(TwccClusterId, usize)> {
         let probe = self.probe_queue.front()?;
 
         if probe.is_complete(now) {
-            let cluster_id = probe.config().cluster();
+            let completed = (probe.config().cluster(), probe.packets_sent());
             self.probe_queue.pop_front();
-            return Some(cluster_id);
+            return Some(completed);
         }
 
         None
@@ -292,18 +319,6 @@ impl LeakyBucketPacer {
             }
         };
 
-        let unpaced = self
-            .queue_states
-            .iter()
-            .filter(|qs| qs.unpaced)
-            .filter_map(|qs| qs.snapshot.first_unsent.map(|t| (t, qs)))
-            .min_by_key(|(t, _)| *t);
-
-        // Unpaced packets (such as audio by default) are sent immediately.
-        if let Some((queued_at, qs)) = unpaced {
-            return Some(((queued_at, PacerReason::Unpaced), Some(qs)));
-        }
-
         let non_empty_queue = {
             let non_empty_queues = self
                 .queue_states
@@ -318,7 +333,9 @@ impl LeakyBucketPacer {
         if let Some(queue) = non_empty_queue {
             if self.adjusted_bitrate > Bitrate::ZERO {
                 // Check if we're actively probing and should use probe-specific timing
-                let poll_at = if let Some(probe) = self.probe_queue.front() {
+                let poll_at = if let Some(probe) = self.probe_queue.front()
+                    .filter(|probe| belongs_to_probe(probe.config(), queue.midrid))
+                {
                     // During probe: use absolute time directly from probe state
                     (probe.next_probe_time(), PacerReason::Probe1)
                 } else {
@@ -390,7 +407,9 @@ impl LeakyBucketPacer {
 
     fn maybe_update_adjusted_bitrate(&mut self, now: Instant) {
         // Use probe's target bitrate if actively probing, otherwise use pacing bitrate
-        self.adjusted_bitrate = if let Some(probe) = self.probe_queue.front() {
+        self.adjusted_bitrate = if let Some(probe) = self.probe_queue.front()
+            .filter(|probe| !probe.config().is_recovery_probe())
+        {
             probe.config().target_bitrate()
         } else {
             self.pacing_bitrate
@@ -592,6 +611,60 @@ mod test {
                 .handle_timeout(deadline, std::iter::once(queue))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn ready_audio_goes_first_at_startup_and_after_video_preselection() {
+        let now = Instant::now();
+        let audio_at = now + duration_ms(2);
+        let video = QueueState {
+            midrid: MidRid("video".into(), None),
+            unpaced: false,
+            use_for_padding: false,
+            snapshot: QueueSnapshot {
+                created_at: now,
+                byte_size: 100,
+                packet_count: 1,
+                first_unsent: Some(now),
+                priority: QueuePriority::Media,
+                ..Default::default()
+            },
+        };
+        let audio = QueueState {
+            midrid: MidRid("audio".into(), None),
+            unpaced: true,
+            snapshot: QueueSnapshot {
+                created_at: audio_at,
+                byte_size: 160,
+                first_unsent: Some(audio_at),
+                ..video.snapshot
+            },
+            ..video
+        };
+
+        for preselected in [true, false] {
+            let mut pacer = LeakyBucketPacer::new(Bitrate::mbps(1));
+            if preselected {
+                pacer.handle_timeout(now, std::iter::once(video));
+                let (midrid, _) = pacer.poll_queue().expect("first video packet");
+                assert_eq!(midrid, video.midrid);
+                pacer.register_send(now, DataSize::bytes(100), midrid);
+                pacer.handle_timeout(now + duration_ms(1), std::iter::once(video));
+                assert_eq!(pacer.next_poll_queue, Some(video.midrid));
+            }
+
+            pacer.handle_timeout(audio_at, [video, audio].into_iter());
+            assert_eq!(
+                pacer.poll_queue(),
+                Some((audio.midrid, None)),
+                "ready audio must go first, cached video: {preselected}",
+            );
+
+            pacer.register_send(audio_at, DataSize::bytes(160), audio.midrid);
+            assert_eq!(pacer.media_debt, DataSize::bytes(160));
+            pacer.handle_timeout(audio_at, std::iter::once(video));
+            assert_eq!(pacer.poll_queue(), Some((video.midrid, None)));
+        }
     }
 
     #[test]

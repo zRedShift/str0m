@@ -1414,6 +1414,29 @@ impl TwccSendRegister {
         (received > 0).then(|| lost as f32 / (received + lost) as f32)
     }
 
+    pub(crate) fn recent_primary_video_ack(
+        &self,
+        route_start: TwccSeq,
+        first_send: Instant,
+        now: Instant,
+        media: (Mid, Pt),
+    ) -> Option<&TwccSendRecord> {
+        self.queue
+            .iter()
+            .rev()
+            .take_while(|record| {
+                record.seq() >= route_start && record.local_send_time() >= first_send
+            })
+            .find(|record| {
+                record.primary_video() == Some(media)
+                    && record.cluster().is_none()
+                    && record.local_send_time() <= now
+                    && record
+                        .egress_report
+                        .is_some_and(|(at, received)| at <= now && received)
+            })
+    }
+
     /// Calculate the RTT for the most recently reported packet.
     pub fn rtt(&self) -> Option<Duration> {
         self.queue.iter().rev().find_map(|s| s.rtt())

@@ -33,7 +33,7 @@ pub enum EgressEstimateEvidence {
     DelayOveruse,
     /// A new loss-controller decrease bound the combined estimate.
     LossReduction,
-    /// A corroborated probe raised the combined estimate. The passive observer does not emit this.
+    /// A corroborated ordinary or confirmed legacy probe raised the measured budget.
     ProbeHeadroom,
     /// A throughput observation with no binding-capacity evidence. It can be application limited.
     ObservedThroughput,
@@ -106,6 +106,7 @@ pub(crate) struct EgressBudget {
     cost: [CostBin; HISTORY_BINS],
     primary_scope: HashMap<Mid, PrimaryScope>,
     negotiated_primary_codecs: HashMap<Mid, Vec<(Pt, CodecSpec)>>,
+    latest_independent_primary: Option<PrimaryAck>,
     latest_primary: Option<PrimaryAck>,
     latest: Option<Observation>,
     latest_decisive: Option<Observation>,
@@ -119,6 +120,7 @@ impl EgressBudget {
             cost: [CostBin::default(); HISTORY_BINS],
             primary_scope: HashMap::new(),
             negotiated_primary_codecs: HashMap::new(),
+            latest_independent_primary: None,
             latest_primary: None,
             latest: None,
             latest_decisive: None,
@@ -137,6 +139,7 @@ impl EgressBudget {
         let negotiated_codec = match self.negotiated_primary_codecs.get(&mid) {
             Some(allowed) => {
                 let Some(codec) = Self::negotiated_codec(allowed, pt) else {
+                    self.primary_scope.remove(&mid);
                     return;
                 };
                 Some(codec)
@@ -216,14 +219,29 @@ impl EgressBudget {
         self.scope_for_ack(ack).is_some()
     }
 
+    pub(crate) fn route_started_at(&self) -> Option<Instant> {
+        self.origin
+    }
+
     pub(crate) fn route_epoch(&self) -> Option<u64> {
         self.origin.map(|_| self.epoch)
     }
 
     pub(crate) fn clear_observation(&mut self) {
+        self.latest_independent_primary = None;
         self.latest_primary = None;
         self.latest = None;
         self.latest_decisive = None;
+    }
+
+    pub(crate) fn clear_headroom(&mut self) {
+        for observation in [&mut self.latest, &mut self.latest_decisive] {
+            if observation
+                .is_some_and(|value| value.evidence == EgressEstimateEvidence::ProbeHeadroom)
+            {
+                *observation = None;
+            }
+        }
     }
 
     pub(crate) fn record(&mut self, now: Instant, kind: PacketKind, twcc: bool, size: usize) {
@@ -238,6 +256,16 @@ impl EgressBudget {
             *bin = CostBin { index, bytes: 0 };
         }
         bin.bytes = bin.bytes.saturating_add(size as u64);
+    }
+
+    pub(crate) fn remember_independent_primary(&mut self, primary: PrimaryAck, now: Instant) {
+        if self.primary_is_fresh(primary, now)
+            && self
+                .latest_independent_primary
+                .is_none_or(|previous| primary.seq > previous.seq)
+        {
+            self.latest_independent_primary = Some(primary);
+        }
     }
 
     pub(crate) fn observe(
@@ -267,7 +295,32 @@ impl EgressBudget {
         if raw_bps == 0 || !(0.0..=1.0).contains(&loss) {
             return;
         }
-        let Some(witness) = primary else { return };
+        // A cut can invalidate permission to raise without proving a new
+        // source-scoped ceiling, for example when no new primary was ACKed.
+        if evidence.is_congestion() {
+            for slot in [&mut self.latest, &mut self.latest_decisive] {
+                if slot.is_some_and(|previous| {
+                    previous.evidence == EgressEstimateEvidence::ProbeHeadroom
+                        && now >= previous.measured_at
+                }) {
+                    *slot = None;
+                }
+            }
+        }
+        let witness = if evidence == EgressEstimateEvidence::ProbeHeadroom {
+            // A probe's paced primary cannot corroborate its own measurement.
+            // Keep the separately received ordinary primary on the same scope.
+            self.latest_independent_primary.filter(|independent| {
+                self.primary_is_fresh(*independent, now)
+                    && self.latest_primary.is_some_and(|primary| {
+                        (primary.mid, primary.pt) == (independent.mid, independent.pt)
+                            && self.acknowledges_current_primary(primary)
+                    })
+            })
+        } else {
+            primary
+        };
+        let Some(witness) = witness else { return };
         let observation = Observation {
             primary: witness,
             measured_at: now,
@@ -275,13 +328,36 @@ impl EgressBudget {
             loss,
             evidence,
         };
-        if self
-            .latest
-            .is_none_or(|previous| now >= previous.measured_at)
+        if primary.is_some()
+            && self.latest.is_none_or(|previous| {
+                now > previous.measured_at
+                    || (now == previous.measured_at
+                        && !self.acknowledges_current_primary(previous.primary))
+            })
         {
             self.latest = Some(observation);
         }
         self.observe_decisive(observation);
+    }
+
+    pub(crate) fn observe_confirmed_recovery(
+        &mut self,
+        primary: PrimaryAck,
+        measured_at: Instant,
+        raw_bps: u32,
+    ) {
+        if !self.primary_is_fresh(primary, measured_at) || raw_bps == 0 {
+            return;
+        }
+        // The confirmation is an eligibility check, not the observation that
+        // measured this rate or the window that incurred the deducted costs.
+        self.observe_decisive(Observation {
+            primary,
+            measured_at,
+            raw_bps,
+            loss: 0.0,
+            evidence: EgressEstimateEvidence::ProbeHeadroom,
+        });
     }
 
     fn observe_decisive(&mut self, observation: Observation) {
@@ -290,10 +366,14 @@ impl EgressBudget {
             evidence,
             ..
         } = observation;
-        if evidence.is_congestion()
-            && self
-                .latest_decisive
-                .is_none_or(|previous| measured_at >= previous.measured_at)
+        if evidence != EgressEstimateEvidence::ObservedThroughput
+            && self.latest_decisive.is_none_or(|previous| {
+                measured_at > previous.measured_at
+                    || (measured_at == previous.measured_at
+                        && (!self.acknowledges_current_primary(previous.primary)
+                            || (evidence.is_congestion()
+                                && previous.evidence == EgressEstimateEvidence::ProbeHeadroom)))
+            })
         {
             // A slower policy poll must be able to see the decision even if
             // another ordinary throughput window completes first.
@@ -307,6 +387,21 @@ impl EgressBudget {
             && now
                 .checked_duration_since(primary.sent_at)
                 .is_some_and(|age| age < MAX_AGE)
+    }
+
+    pub(crate) fn get(
+        &self,
+        now: Instant,
+        not_before: Instant,
+        accepts_primary: impl Fn(Mid, Pt, CodecSpec) -> bool,
+    ) -> Option<VideoEgressBudget> {
+        let observation = self.latest?;
+        let primary = observation.primary;
+        let scope = self.scope_for_ack(primary)?;
+        if !accepts_primary(primary.mid, primary.pt, scope.codec) {
+            return None;
+        }
+        self.for_observation(observation, now, not_before)
     }
 
     pub(crate) fn get_qualified(
@@ -386,6 +481,363 @@ impl EgressBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn observe_legacy_fixture(
+        budget: &mut EgressBudget,
+        primary: Option<PrimaryAck>,
+        now: Instant,
+        decision: Option<EgressDecision>,
+    ) {
+        if let Some(primary) = primary {
+            budget.record_primary_send(
+                primary.mid,
+                primary.pt,
+                video_codec(crate::format::Codec::Vp8),
+                primary.seq,
+            );
+        }
+        if let Some(primary) = primary {
+            budget.remember_independent_primary(primary, now);
+        }
+        budget.observe(primary, now, decision);
+    }
+
+    fn at(start: Instant, ms: u64) -> Instant {
+        start + Duration::from_millis(ms)
+    }
+
+    fn ack(seq: u64, sent_at: Instant) -> PrimaryAck {
+        PrimaryAck {
+            mid: Mid::from("video"),
+            pt: Pt::from(96),
+            seq: seq.into(),
+            sent_at,
+        }
+    }
+
+    fn ordinary(
+        budget: &mut EgressBudget,
+        primary: PrimaryAck,
+        now: Instant,
+        raw_bps: u32,
+        loss: f32,
+    ) {
+        observe_legacy_fixture(
+            budget,
+            Some(primary),
+            now,
+            Some(EgressDecision {
+                raw_bps,
+                loss,
+                evidence: EgressEstimateEvidence::ObservedThroughput,
+            }),
+        );
+    }
+
+    #[test]
+    fn body_costs_are_filtered_by_track_and_twcc() {
+        let start = Instant::now();
+        let mut budget = EgressBudget::new();
+        budget.start_route(start);
+        let primary = ack(10, at(start, 185));
+        budget.record(at(start, 15), PacketKind::Audio, true, 1000);
+        budget.record(at(start, 17), PacketKind::Audio, false, 9000);
+        budget.record(at(start, 115), PacketKind::Padding, true, 9000);
+        budget.record(at(start, 120), PacketKind::Rtx, true, 500);
+        budget.record(at(start, 125), PacketKind::Video(primary.mid), true, 9000);
+        assert!(
+            budget
+                .get(at(start, 190), start, |mid, _, _| mid == primary.mid)
+                .is_none()
+        );
+
+        ordinary(&mut budget, primary, at(start, 200), 100_000, 0.1);
+        let measured = budget
+            .get(at(start, 200), start, |mid, _, _| mid == primary.mid)
+            .unwrap();
+        assert_eq!(measured.net_video_bps, 40_000);
+        assert_eq!(measured.raw_rtp_payload_bps, 100_000);
+        assert_eq!(measured.loss, 0.1);
+        assert_eq!(
+            budget
+                .get(at(start, 200), at(start, 1), |mid, _, _| mid == primary.mid)
+                .unwrap()
+                .net_video_bps,
+            60_000
+        );
+
+        budget.record(at(start, 205), PacketKind::Audio, true, 9000);
+        assert_eq!(
+            budget.get(at(start, 205), start, |mid, _, _| mid == primary.mid),
+            Some(measured)
+        );
+        assert!(
+            budget
+                .get(at(start, 205), start, |mid, _, _| mid == Mid::from("other"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn duplicate_reordered_or_stale_primary_cannot_refresh() {
+        let start = Instant::now();
+        let mut budget = EgressBudget::new();
+        budget.start_route(start);
+        let primary = ack(10, at(start, 185));
+        ordinary(&mut budget, primary, at(start, 200), 100_000, 0.1);
+        let first = budget
+            .get(at(start, 200), start, |mid, _, _| mid == primary.mid)
+            .unwrap();
+        ordinary(&mut budget, primary, at(start, 300), 120_000, 0.0);
+        ordinary(
+            &mut budget,
+            ack(9, at(start, 190)),
+            at(start, 400),
+            120_000,
+            0.0,
+        );
+        ordinary(
+            &mut budget,
+            ack(11, at(start, 199)),
+            at(start, 200),
+            120_000,
+            0.0,
+        );
+        ordinary(
+            &mut budget,
+            ack(12, at(start, 199)),
+            at(start, 2200),
+            120_000,
+            0.0,
+        );
+        assert_eq!(
+            budget.get(at(start, 2199), start, |mid, _, _| mid == primary.mid),
+            Some(first)
+        );
+        assert!(
+            budget
+                .get(at(start, 2200), start, |mid, _, _| mid == primary.mid)
+                .is_none()
+        );
+        assert!(
+            budget
+                .get(at(start, 300), at(start, 190), |mid, _, _| mid
+                    == primary.mid)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn idle_renomination_advances_epoch_and_rejects_old_send() {
+        let start = Instant::now();
+        let mut budget = EgressBudget::new();
+        budget.start_route(start);
+        let old = ack(10, at(start, 150));
+        budget.record(at(start, 45), PacketKind::Audio, true, 8000);
+        ordinary(&mut budget, old, at(start, 200), 100_000, 0.1);
+        let before = budget
+            .get(at(start, 200), start, |mid, _, _| mid == old.mid)
+            .unwrap();
+
+        budget.start_route(at(start, 250));
+        budget.start_route(at(start, 300));
+        ordinary(&mut budget, old, at(start, 500), 100_000, 0.1);
+        assert!(
+            budget
+                .get(at(start, 500), start, |mid, _, _| mid == old.mid)
+                .is_none()
+        );
+        ordinary(
+            &mut budget,
+            ack(11, at(start, 450)),
+            at(start, 500),
+            100_000,
+            0.0,
+        );
+        let after = budget
+            .get(at(start, 500), start, |mid, _, _| mid == old.mid)
+            .unwrap();
+        assert_eq!(after.route_epoch, before.route_epoch + 2);
+        assert_eq!(after.net_video_bps, 100_000);
+    }
+
+    #[test]
+    fn full_cost_coverage_outlives_the_packet_count_window() {
+        let start = Instant::now();
+        let mut budget = EgressBudget::new();
+        budget.start_route(start);
+        for ms in 0..2000 {
+            budget.record(at(start, ms), PacketKind::Rtx, true, 100);
+        }
+        let primary = ack(2001, at(start, 1999));
+        ordinary(&mut budget, primary, at(start, 2000), 2_000_000, 0.0);
+        let initial = budget
+            .get(at(start, 2000), start, |mid, _, _| mid == primary.mid)
+            .unwrap();
+        assert_eq!(initial.net_video_bps, 1_200_000);
+        for ms in 2000..4000 {
+            budget.record(at(start, ms), PacketKind::Audio, true, 300);
+        }
+        assert_eq!(
+            budget.get(at(start, 3999), start, |mid, _, _| mid == primary.mid),
+            Some(initial)
+        );
+    }
+
+    #[test]
+    fn qualified_read_keeps_decisive_evidence_until_expiry_without_reviving_an_old_track() {
+        let start = Instant::now();
+        let mut budget = EgressBudget::new();
+        budget.start_route(start);
+        let main = ack(10, at(start, 185));
+        let fourth = PrimaryAck {
+            mid: Mid::from("fourth"),
+            ..ack(11, at(start, 285))
+        };
+        let pressure = EgressDecision {
+            raw_bps: 800_000,
+            loss: 0.0,
+            evidence: EgressEstimateEvidence::DelayOveruse,
+        };
+        observe_legacy_fixture(&mut budget, Some(main), at(start, 200), Some(pressure));
+        ordinary(&mut budget, fourth, at(start, 300), 650_000, 0.0);
+
+        let combined = budget
+            .get_qualified(at(start, 950), start, |_, _, _| true)
+            .unwrap();
+        assert_eq!(combined.evidence, EgressEstimateEvidence::DelayOveruse);
+        assert_eq!(combined.budget.measured_at, at(start, 200));
+        assert_eq!(combined.budget.raw_rtp_payload_bps, 800_000);
+        assert!(
+            budget
+                .get(at(start, 950), start, |mid, _, _| mid == main.mid)
+                .is_none()
+        );
+
+        let after_scope_change = budget
+            .get_qualified(at(start, 950), at(start, 190), |_, _, _| true)
+            .unwrap();
+        assert_eq!(
+            after_scope_change.evidence,
+            EgressEstimateEvidence::ObservedThroughput
+        );
+        assert_eq!(
+            budget.get_qualified(at(start, 950), start, |mid, _, _| mid == fourth.mid),
+            Some(after_scope_change)
+        );
+        assert_eq!(
+            budget.get_qualified(at(start, 2200), start, |_, _, _| true),
+            Some(after_scope_change)
+        );
+    }
+
+    #[test]
+    fn loss_reduction_supersedes_recent_headroom_even_without_a_primary_ack() {
+        let start = Instant::now();
+        for ack_in_loss_report in [false, true] {
+            let mut budget = EgressBudget::new();
+            budget.start_route(start);
+            let probe = EgressDecision {
+                raw_bps: 2_000_000,
+                loss: 0.0,
+                evidence: EgressEstimateEvidence::ProbeHeadroom,
+            };
+            observe_legacy_fixture(
+                &mut budget,
+                Some(ack(10, at(start, 100))),
+                at(start, 150),
+                Some(probe),
+            );
+            assert_eq!(
+                budget
+                    .get_qualified(at(start, 200), start, |_, _, _| true)
+                    .unwrap()
+                    .evidence,
+                EgressEstimateEvidence::ProbeHeadroom,
+            );
+            let loss = EgressDecision {
+                raw_bps: 900_000,
+                loss: 0.12,
+                evidence: EgressEstimateEvidence::LossReduction,
+            };
+            observe_legacy_fixture(
+                &mut budget,
+                ack_in_loss_report.then(|| ack(11, at(start, 250))),
+                at(start, 300),
+                Some(loss),
+            );
+            let current = budget.get_qualified(at(start, 750), start, |_, _, _| true);
+            if ack_in_loss_report {
+                let current = current.unwrap();
+                assert_eq!(current.evidence, EgressEstimateEvidence::LossReduction);
+                assert_eq!(current.budget.raw_rtp_payload_bps, 900_000);
+            } else {
+                assert!(current.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn probe_only_feedback_requires_a_recent_primary_on_this_route() {
+        let start = Instant::now();
+        let mut budget = EgressBudget::new();
+        let decision = || {
+            Some(EgressDecision {
+                raw_bps: 2_000_000,
+                loss: 0.0,
+                evidence: EgressEstimateEvidence::ProbeHeadroom,
+            })
+        };
+        budget.start_route(start);
+        observe_legacy_fixture(&mut budget, None, at(start, 200), decision());
+        assert!(
+            budget
+                .get_qualified(at(start, 200), start, |_, _, _| true)
+                .is_none()
+        );
+
+        let primary = ack(10, at(start, 205));
+        observe_legacy_fixture(&mut budget, Some(primary), at(start, 220), None);
+        assert!(
+            budget
+                .get_qualified(at(start, 220), start, |_, _, _| true)
+                .is_none()
+        );
+        observe_legacy_fixture(&mut budget, None, at(start, 300), decision());
+        let measured = budget
+            .get_qualified(at(start, 300), start, |_, _, _| true)
+            .unwrap();
+        assert_eq!(measured.budget.measured_at, at(start, 300));
+        assert_eq!(measured.evidence, EgressEstimateEvidence::ProbeHeadroom);
+        assert!(
+            budget
+                .get(at(start, 300), start, |mid, _, _| mid == primary.mid)
+                .is_none()
+        );
+
+        observe_legacy_fixture(&mut budget, None, at(start, 2_205), decision());
+        assert_eq!(
+            budget.get_qualified(at(start, 2_205), start, |_, _, _| true),
+            Some(measured)
+        );
+        budget.start_route(at(start, 2_210));
+        observe_legacy_fixture(&mut budget, Some(primary), at(start, 2_400), decision());
+        assert!(
+            budget
+                .get_qualified(at(start, 2_400), start, |_, _, _| true)
+                .is_none()
+        );
+        observe_legacy_fixture(
+            &mut budget,
+            Some(ack(11, at(start, 2_365))),
+            at(start, 2_410),
+            decision(),
+        );
+        let new = budget
+            .get_qualified(at(start, 2_410), start, |_, _, _| true)
+            .unwrap();
+        assert_eq!(new.budget.route_epoch, measured.budget.route_epoch + 1);
+    }
 
     fn video_codec(codec: crate::format::Codec) -> CodecSpec {
         CodecSpec {

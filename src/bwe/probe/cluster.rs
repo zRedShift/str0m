@@ -6,7 +6,7 @@
 use std::cmp;
 use std::time::{Duration, Instant};
 
-use crate::rtp_::{Bitrate, DataSize, TwccClusterId};
+use crate::rtp_::{Bitrate, DataSize, Mid, TwccClusterId};
 use crate::util::{already_happened, not_happening};
 
 const MAX_PADDING_PACKET_SIZE: DataSize = DataSize::bytes(240);
@@ -48,6 +48,7 @@ pub enum ProbeKind {
     Exponential,
     Allocation { in_alr: bool },
     PeriodicAlr,
+    Recovery { mid: Mid },
     LargeDrop,
     Stagnant,
 }
@@ -56,7 +57,7 @@ impl ProbeKind {
     pub(crate) fn is_alr(&self) -> bool {
         matches!(
             self,
-            ProbeKind::PeriodicAlr | ProbeKind::Allocation { in_alr: true }
+            ProbeKind::PeriodicAlr | ProbeKind::Recovery { .. } | ProbeKind::Allocation { in_alr: true }
         )
     }
 }
@@ -100,6 +101,17 @@ impl ProbeClusterConfig {
     /// Check if this probe was created during ALR.
     pub fn is_alr_probe(&self) -> bool {
         self.kind.is_alr()
+    }
+
+    pub(crate) fn is_recovery_probe(&self) -> bool {
+        self.recovery_mid().is_some()
+    }
+
+    pub(crate) fn recovery_mid(&self) -> Option<Mid> {
+        match self.kind {
+            ProbeKind::Recovery { mid } => Some(mid),
+            _ => None,
+        }
     }
 
     /// Get the probe cluster ID.
@@ -173,6 +185,10 @@ impl ProbeClusterState {
     /// Get the probe configuration.
     pub fn config(&self) -> &ProbeClusterConfig {
         &self.config
+    }
+
+    pub(crate) fn packets_sent(&self) -> usize {
+        self.packets_sent
     }
 
     /// Calculates the next probe time based on total bytes sent and target bitrate.
