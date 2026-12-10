@@ -76,6 +76,7 @@ impl TelephonePackets {
             // The RTP timestamp and wallclock identify the segment start. `not_before` is the
             // independent send deadline for this packet.
             wallclock,
+            enqueue_time: not_before,
             rtp_time,
             not_before: Some(not_before),
             start_of_talk_spurt: marker,

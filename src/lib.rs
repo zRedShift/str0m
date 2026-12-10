@@ -1501,7 +1501,10 @@ impl Rtc {
 
         // Disjoint borrows let the writer arm readiness within each mutation.
         let Rtc {
-            session, readiness, last_now, ..
+            session,
+            readiness,
+            last_now,
+            ..
         } = self;
 
         // This does not catch potential RIDs required to send simulcast, but
@@ -1509,6 +1512,29 @@ impl Rtc {
         session.media_by_mid(mid)?;
 
         Some(Writer::new(session, readiness, mid, *last_now))
+    }
+
+    /// Oldest queued video data on the exact MID and RID, in the RTC input clock.
+    ///
+    /// Includes frames awaiting packetization and the first queued primary RTP
+    /// packet. The time comes from the current RTC input clock at enqueue or
+    /// packetization. Media timestamps, repairs and padding are excluded.
+    pub fn oldest_unpolled_video_enqueue_time(
+        &self,
+        mid: Mid,
+        rid: Option<Rid>,
+    ) -> Option<Instant> {
+        let media = self.session.media_by_mid(mid)?;
+        if !media.has_exact_video_queue(rid) {
+            return None;
+        }
+        let frame = media.oldest_pending_enqueue_time(rid);
+        let packet = self
+            .session
+            .streams
+            .stream_tx_by_exact_midrid_ref(crate::rtp_::MidRid(mid, rid))
+            .and_then(|stream| stream.oldest_unpolled_enqueue_time());
+        frame.into_iter().chain(packet).min()
     }
 
     /// Currently configured media.

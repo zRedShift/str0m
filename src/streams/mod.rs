@@ -675,6 +675,18 @@ impl Streams {
         self.streams_tx.values_mut().find(|s| s.is_midrid(midrid))
     }
 
+    pub(crate) fn stream_tx_by_exact_midrid(&mut self, midrid: MidRid) -> Option<&mut StreamTx> {
+        self.streams_tx
+            .values_mut()
+            .find(|stream| stream.mid() == midrid.mid() && stream.rid() == midrid.rid())
+    }
+
+    pub(crate) fn stream_tx_by_exact_midrid_ref(&self, midrid: MidRid) -> Option<&StreamTx> {
+        self.streams_tx
+            .values()
+            .find(|stream| stream.mid() == midrid.mid() && stream.rid() == midrid.rid())
+    }
+
     pub(crate) fn stream_rx_by_midrid(&mut self, midrid: MidRid) -> Option<&mut StreamRx> {
         self.streams_rx.values_mut().find(|s| s.is_midrid(midrid))
     }

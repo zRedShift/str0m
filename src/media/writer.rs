@@ -87,6 +87,40 @@ impl<'a> Writer<'a> {
             .map(|p| p.pt())
     }
 
+    /// Discard video queued for this writer's MID and RID, before it is serialized.
+    ///
+    /// Returns the discarded and retained payload byte counts, in that order.
+    /// RTP payload counts exclude transport headers. An access unit with already
+    /// serialized packets retains its tail through the marker. The rest of the
+    /// writer's unpolled video is discarded. Already serialized output,
+    /// retransmission state, audio and other writers are unaffected.
+    ///
+    /// Returns `None` without discarding anything for a non-video writer, an
+    /// invalid RID, or if the queued RTP cannot be proven to be a contiguous
+    /// suffix of internally allocated sequence numbers. The next frame should
+    /// be an independent picture if any video was discarded.
+    pub fn discard_unsent_video(&mut self) -> Option<(usize, usize)> {
+        let media = self.session.media_by_mid(self.mid)?;
+        if !media.has_exact_video_queue(self.rid) {
+            return None;
+        }
+
+        let midrid = MidRid(self.mid, self.rid);
+        let streams = &mut self.session.streams;
+        let (discarded_bytes, retained_bytes) =
+            if let Some(stream) = streams.stream_tx_by_exact_midrid(midrid) {
+                stream.discard_unpolled()?
+            } else if streams.stream_tx_by_midrid(midrid).is_some() {
+                return None;
+            } else {
+                (0, 0)
+            };
+        let media = media_by_mid_mut(&mut self.session.medias, self.mid);
+        let frame_bytes = media.discard_pending_for_rid(self.rid);
+        let _wake = self.readiness.wake();
+        Some((frame_bytes.saturating_add(discarded_bytes), retained_bytes))
+    }
+
     /// Add on an Rtp Stream Id. This is typically used to separate simulcast layers.
     pub fn rid(mut self, rid: Rid) -> Self {
         self.rid = Some(rid);
@@ -244,6 +278,7 @@ impl<'a> Writer<'a> {
                 pt,
                 rid: self.rid,
                 wallclock,
+                enqueue_time: self.now,
                 rtp_time,
                 not_before: self.immediate_fifo.then_some(self.now),
                 data,

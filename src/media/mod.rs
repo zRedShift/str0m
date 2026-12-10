@@ -203,6 +203,7 @@ pub(crate) struct ToPayload {
     pub pt: Pt,
     pub rid: Option<Rid>,
     pub wallclock: Instant,
+    pub enqueue_time: Instant,
     pub rtp_time: MediaTime,
     /// Optional send deadline, acting as an informal pacer. Telephone packets use it to
     /// spread updates over the event duration; regular media has no deadline.
@@ -528,6 +529,34 @@ impl Media {
             .iter()
             .position(|p| p.not_before.unwrap_or(p.wallclock) > queue_time)
             .unwrap_or(self.to_payload.len())
+    }
+
+    pub(crate) fn has_exact_video_queue(&self, rid: Option<Rid>) -> bool {
+        self.kind().is_video()
+            && rid.map_or_else(
+                || !self.rids_tx().is_specific(),
+                |rid| self.rids_tx().contains(rid),
+            )
+    }
+
+    pub(crate) fn oldest_pending_enqueue_time(&self, rid: Option<Rid>) -> Option<Instant> {
+        self.to_payload
+            .iter()
+            .filter(|entry| entry.rid == rid)
+            .map(|entry| entry.enqueue_time)
+            .min()
+    }
+
+    fn discard_pending_for_rid(&mut self, rid: Option<Rid>) -> usize {
+        let mut bytes = 0usize;
+        self.to_payload.retain(|pending| {
+            if pending.rid != rid {
+                return true;
+            }
+            bytes = bytes.saturating_add(pending.data.len());
+            false
+        });
+        bytes
     }
 
     fn set_to_payload(&mut self, to_payload: ToPayload) -> Result<(), RtcError> {

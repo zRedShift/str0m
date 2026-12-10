@@ -115,6 +115,7 @@ pub struct StreamTx {
     /// The last seq_no that we sent, either by increasing seq_no ourselves (media API), or by
     /// direct RTP mode writing.
     last_sent_seq_no: SeqNo,
+    partial_rtp_timestamp: Option<u32>,
 
     /// When we last sent something for this encoded stream, packet or RTCP.
     last_used: Instant,
@@ -388,6 +389,7 @@ impl StreamTx {
             seq_no: SeqNo::default(),
             seq_no_rtx: SeqNo::default(),
             last_sent_seq_no: SeqNo::default(),
+            partial_rtp_timestamp: None,
             last_used: already_happened(),
             rtp_and_wallclock: None,
             serialized_sr_anchor: None,
@@ -807,6 +809,7 @@ impl StreamTx {
         let seq_no = next.seq_no;
         if next.kind == NextPacketKind::Regular {
             self.last_sent_seq_no = seq_no;
+            self.partial_rtp_timestamp = (!header.marker).then_some(header.timestamp);
             self.regular_rtp_polls += 1;
         }
 
@@ -1416,6 +1419,21 @@ impl StreamTx {
         }
     }
 
+    pub(crate) fn oldest_unpolled_enqueue_time(&self) -> Option<Instant> {
+        self.send_queue.oldest_unpolled_enqueue_time()
+    }
+
+    pub(crate) fn discard_unpolled(&mut self) -> Option<(usize, usize)> {
+        let last_serialized = (self.regular_rtp_polls != 0)
+            .then_some((self.last_sent_seq_no, self.partial_rtp_timestamp));
+        let (rewind, removed_bytes, kept_bytes) = self
+            .send_queue
+            .discard_unpolled_suffix(last_serialized, self.seq_no)?;
+        self.queue_info = None;
+        self.seq_no = rewind;
+        Some((removed_bytes, kept_bytes))
+    }
+
     pub(crate) fn reset_buffers(&mut self) {
         self.send_queue.clear();
         self.queue_info = None;
@@ -1442,6 +1460,7 @@ impl StreamTx {
         self.serialized_sr_anchor = None;
         self.last_sender_report = already_happened();
         self.regular_rtp_polls = 0;
+        self.partial_rtp_timestamp = None;
         self.startup_audio_sr_count = 0;
         self.startup_audio_sr_rtp_polls = 0;
 
@@ -1933,6 +1952,147 @@ mod test {
         let second = startup_sr_create(&mut stream, second_at, intervals).unwrap();
         assert_eq!(second.rtp_time.numer(), 10_400);
         assert_eq!(second.rtp_time.denom(), 8_000);
+    }
+
+    #[test]
+    fn discard_video_suffix_preserves_serialized_packets_and_reuses_only_unpolled_sequences() {
+        let now = Instant::now();
+        let mut stream = startup_sr_stream(MediaKind::Video);
+        stream.rtx = Some(43.into());
+        stream.seq_no = 65_534.into();
+        let pt = 96.into();
+
+        for _ in 0..3 {
+            let seq = stream.next_seq_no();
+            stream.write_rtp(
+                RtpWrite::new(pt, seq, 9_000, now, [1, 2, 3])
+                    .nackable(true)
+                    .marker(true),
+            );
+        }
+        stream.send_queue.handle_timeout(now);
+
+        let codecs = CodecConfig::new_with_defaults();
+        let exts = ExtensionMap::standard();
+        let mut twcc = 65_534;
+        let mut buf = vec![];
+        let serialized = stream
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .expect("one fragment was serialized before recovery");
+        assert_eq!(serialized.header.sequence_number, 65_534);
+        assert_eq!(serialized.header.ext_vals.transport_cc, Some(65_534));
+        assert!(
+            stream
+                .rtx_cache
+                .get_cached_packet_by_seq_no(serialized.seq_no)
+                .is_some()
+        );
+        assert_eq!(stream.discard_unpolled(), Some((6, 0)));
+        assert_eq!(stream.queue_state(now).snapshot.packet_count, 0);
+        assert_eq!(stream.regular_rtp_polls, 1);
+        assert!(
+            stream
+                .rtx_cache
+                .get_cached_packet_by_seq_no(serialized.seq_no)
+                .is_some()
+        );
+        assert_eq!(
+            twcc, 65_535,
+            "retired packets never consume transport sequences"
+        );
+
+        let replacement = stream.next_seq_no();
+        startup_sr_write(&mut stream, pt, *replacement, 18_000, now, now);
+        let next = stream
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .expect("replacement access unit is serialized");
+        assert_eq!(*next.seq_no, 65_535);
+        assert_eq!(next.header.sequence_number, 65_535);
+        assert_eq!(next.header.timestamp, 18_000);
+        assert_eq!(next.header.ext_vals.transport_cc, Some(65_535));
+        let wrapped = stream.next_seq_no();
+        startup_sr_write(&mut stream, pt, *wrapped, 27_000, now, now);
+        let next = stream
+            .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
+            .expect("replacement crosses the sequence wrap");
+        assert_eq!(*next.seq_no, 65_536);
+        assert_eq!(next.header.sequence_number, 0);
+        assert_eq!(next.header.ext_vals.transport_cc, Some(0));
+        assert_eq!(stream.regular_rtp_polls, 3);
+    }
+
+    #[test]
+    fn discard_video_suffix_keeps_the_serialized_frames_tail() {
+        let now = Instant::now();
+        let pt = 96.into();
+        let mut stream = startup_sr_stream(MediaKind::Video);
+        stream.seq_no = 65_534.into();
+        for (timestamp, marker) in [
+            (9_000, false),
+            (9_000, false),
+            (9_000, true),
+            (18_000, true),
+        ] {
+            let seq = stream.next_seq_no();
+            stream.write_rtp(RtpWrite::new(pt, seq, timestamp, now, [1, 2, 3]).marker(marker));
+        }
+        stream.send_queue.handle_timeout(now);
+        startup_sr_poll_regular(&mut stream, now);
+        assert_eq!(stream.discard_unpolled(), Some((3, 6)));
+        let state = stream.queue_state(now);
+        assert_eq!(state.snapshot.packet_count, 2);
+        assert_eq!(state.snapshot.byte_size, 6);
+        assert_eq!(stream.discard_unpolled(), Some((0, 6)));
+        startup_sr_poll_regular(&mut stream, now);
+        assert_eq!(stream.partial_rtp_timestamp, Some(9_000));
+        startup_sr_poll_regular(&mut stream, now);
+        assert!(stream.partial_rtp_timestamp.is_none());
+        assert_eq!(
+            *stream.next_seq_no(),
+            65_537,
+            "the retired AU number is reused after the preserved marker"
+        );
+    }
+
+    #[test]
+    fn discard_video_suffix_leaves_unproven_rtp_ownership_untouched() {
+        let now = Instant::now();
+        let mut stream = startup_sr_stream(MediaKind::Video);
+        stream.seq_no = 20.into();
+        let seq = stream.next_seq_no();
+        startup_sr_write(&mut stream, 96.into(), *seq, 9_000, now, now);
+        // The frame allocator does not own the next queued external RTP packet.
+        startup_sr_write(&mut stream, 96.into(), 29, 9_000, now, now);
+
+        assert_eq!(stream.discard_unpolled(), None);
+        assert_eq!(stream.queue_state(now).snapshot.packet_count, 2);
+        assert_eq!(*stream.next_seq_no(), 21);
+    }
+
+    #[test]
+    fn discard_video_suffix_requires_both_allocator_and_serialized_adjacency() {
+        let now = Instant::now();
+        let pt = 96.into();
+        let mut stream = startup_sr_stream(MediaKind::Video);
+        stream.seq_no = 20.into();
+        let sent = stream.next_seq_no();
+        stream.write_rtp(RtpWrite::new(pt, sent, 9_000, now, [1, 2, 3]).marker(true));
+        stream.send_queue.handle_timeout(now);
+        startup_sr_poll_regular(&mut stream, now);
+        let assigned_elsewhere = stream.next_seq_no();
+        let queued = stream.next_seq_no();
+        startup_sr_write(&mut stream, pt, *queued, 18_000, now, now);
+        assert_eq!(*assigned_elsewhere, 21);
+        assert_eq!(stream.discard_unpolled(), None, "missing front fence");
+        assert_eq!(stream.queue_state(now).snapshot.packet_count, 1);
+
+        let mut stream = startup_sr_stream(MediaKind::Video);
+        stream.seq_no = 20.into();
+        let queued = stream.next_seq_no();
+        startup_sr_write(&mut stream, pt, *queued, 9_000, now, now);
+        let _ = stream.next_seq_no();
+        assert_eq!(stream.discard_unpolled(), None, "missing tail fence");
+        assert_eq!(stream.queue_state(now).snapshot.packet_count, 1);
     }
 
     #[test]

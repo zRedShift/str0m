@@ -5,6 +5,7 @@ use crate::pacer::{QueuePriority, QueueSnapshot};
 use crate::util::not_happening;
 
 use super::RtpPacket;
+use crate::rtp_::SeqNo;
 
 #[derive(Debug)]
 struct QueuedPacket {
@@ -120,6 +121,72 @@ impl SendQueue {
                 QueuePriority::Empty
             },
         }
+    }
+
+    pub(crate) fn oldest_unpolled_enqueue_time(&self) -> Option<Instant> {
+        self.queue
+            .front()
+            .map(|queued| queued.packet.timestamp)
+            .filter(|at| *at != not_happening())
+    }
+
+    pub(crate) fn discard_unpolled_suffix(
+        &mut self,
+        last_serialized: Option<(SeqNo, Option<u32>)>,
+        next: SeqNo,
+    ) -> Option<(SeqNo, usize, usize)> {
+        if self.queue.is_empty() {
+            return Some((next, 0, 0));
+        }
+        let first = self.queue.front()?.packet.seq_no;
+        if last_serialized.is_some_and(|(last, _)| !last.is_next(first)) {
+            return None;
+        }
+
+        let mut expected = *first;
+        let mut partial_timestamp = last_serialized.and_then(|(_, timestamp)| timestamp);
+        let mut kept = 0usize;
+        let mut kept_bytes = 0usize;
+        let mut removed_bytes = 0usize;
+        for queued in &self.queue {
+            let packet = &queued.packet;
+            if *packet.seq_no != expected {
+                return None;
+            }
+            expected = expected.checked_add(1)?;
+            if let Some(timestamp) = partial_timestamp {
+                // Never disguise a missing tail as the end of an intact AU.
+                if packet.header.timestamp != timestamp {
+                    return None;
+                }
+                kept += 1;
+                kept_bytes = kept_bytes.saturating_add(packet.payload.len());
+                if packet.header.marker {
+                    partial_timestamp = None;
+                }
+            } else {
+                removed_bytes = removed_bytes.saturating_add(packet.payload.len());
+            }
+        }
+        if expected != *next || partial_timestamp.is_some() {
+            return None;
+        }
+        let rewind = self
+            .queue
+            .get(kept)
+            .map_or(next, |queued| queued.packet.seq_no);
+        for queued in self.queue.drain(kept..) {
+            let packet = queued.packet;
+            if packet.timestamp != not_happening() {
+                let accounted_at = self.total.last.expect("timestamped packet was accounted");
+                self.total.decrease(
+                    accounted_at,
+                    packet.payload.len(),
+                    accounted_at - packet.timestamp,
+                );
+            }
+        }
+        Some((rewind, removed_bytes, kept_bytes))
     }
 
     pub(crate) fn clear(&mut self) {
