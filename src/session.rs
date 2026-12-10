@@ -32,7 +32,7 @@ use crate::rtp_::Pt;
 use crate::rtp_::SRTCP_OVERHEAD;
 use crate::rtp_::SeqNo;
 use crate::rtp_::SeqNoWindow;
-use crate::rtp_::{Bitrate, ExtensionMap, Goodbye, Mid, ReportList, Rtcp, RtcpFb};
+use crate::rtp_::{Bitrate, DataSize, ExtensionMap, Goodbye, Mid, ReportList, Rtcp, RtcpFb};
 use crate::rtp_::{Dlrr, DlrrItem, ExtendedReport, ReportBlock};
 use crate::rtp_::{RtpHeader, SessionId, TwccPacketId, extend_u16};
 use crate::rtp_::{SrtpContext, Ssrc};
@@ -55,6 +55,12 @@ const MAX_PENDING_RRTRS: usize = 300;
 
 /// Maximum number of DLRR items to include in a single ExtendedReport.
 const MAX_DLRR_PER_REPORT: usize = 50;
+
+const OFFERED_RATE_WINDOW: Duration = Duration::from_millis(500);
+const REMB_PACING_MAX_AGE: Duration = Duration::from_secs(2);
+// One 1,500-byte packet per 500 ms, the existing media debt horizon. Below
+// this, integer byte accounting cannot represent a normal video packet well.
+const MIN_FALLBACK_VIDEO_PACING_BPS: u64 = 24_000;
 
 pub(crate) struct Session {
     id: SessionId,
@@ -108,6 +114,7 @@ pub(crate) struct Session {
     /// A pacer for sending RTP at specific rate.
     pacer: PacerImpl,
     pacer_control: PacerControl,
+    no_twcc_pacing: Option<NoTwccPacing>,
 
     // temporary buffer when getting the next (unencrypted) RTP packet from Media line.
     poll_packet_buf: Vec<u8>,
@@ -158,6 +165,43 @@ struct LastRrtr {
     lrr: u32,
     /// When the RRTR arrived locally.
     received_at: Instant,
+}
+
+#[derive(Default)]
+struct NoTwccPacing {
+    video_mids: Vec<Mid>,
+    sampled_since: Option<Instant>,
+    sampled_bytes: usize,
+    nominal: Option<Bitrate>,
+    remb: Option<(Ssrc, Bitrate, Instant)>,
+}
+
+impl NoTwccPacing {
+    fn observe_primary(&mut self, now: Instant, bytes: usize) {
+        if self.sampled_since.is_some_and(|since| {
+            now.saturating_duration_since(since) > OFFERED_RATE_WINDOW * 2
+        }) {
+            self.sampled_since = None;
+            self.sampled_bytes = 0;
+            self.nominal = None;
+        }
+        if bytes == 0 {
+            return;
+        }
+        let Some(since) = self.sampled_since else {
+            // A single queued access unit, especially a keyframe, cannot
+            // establish a rate. Count only arrivals after this boundary.
+            self.sampled_since = Some(now);
+            return;
+        };
+        let elapsed = now.saturating_duration_since(since);
+        self.sampled_bytes = self.sampled_bytes.saturating_add(bytes);
+        if elapsed >= OFFERED_RATE_WINDOW {
+            self.nominal = Some(DataSize::from(self.sampled_bytes) / elapsed);
+            self.sampled_since = Some(now);
+            self.sampled_bytes = 0;
+        }
+    }
 }
 
 impl Session {
@@ -223,6 +267,7 @@ impl Session {
             enable_twcc_feedback: false,
             pacer,
             pacer_control: PacerControl::new(config.bwe_pacing_factor),
+            no_twcc_pacing: None,
             poll_packet_buf: vec![0; 2000],
             pending_packet: None,
             media_bytes_rx: 0,
@@ -307,7 +352,7 @@ impl Session {
 
         let do_nack = now >= self.nack_at().unwrap_or(not_happening());
 
-        self.streams.handle_timeout(
+        let admitted_paced_bytes = self.streams.handle_timeout(
             now,
             sender_ssrc,
             do_nack,
@@ -355,7 +400,7 @@ impl Session {
             self.last_nack = now;
         }
 
-        let probe_media = self.handle_timeout_bwe(now);
+        let probe_media = self.handle_timeout_bwe(now, admitted_paced_bytes);
         self.update_queue_state(now, probe_media);
 
         if let Some(twcc_at) = self.twcc_at() {
@@ -367,14 +412,17 @@ impl Session {
         Ok(())
     }
 
-    fn handle_timeout_bwe(&mut self, now: Instant) -> Option<(Mid, Pt)> {
+    fn handle_timeout_bwe(&mut self, now: Instant, admitted_paced_bytes: usize) -> Option<(Mid, Pt)> {
         self.bwe.as_ref()?;
 
         // We can request probes once SRTP keys are available and a non-stopped,
         // sending media section has both a transport sequence extension and a
         // payload type supporting TWCC feedback. No prior media packet or RTX
         // stream is required. The Direct API uses its configured capabilities.
-        let probe_media = self.srtp_tx.as_ref().and_then(|_| self.probe_media());
+        let probe_media = self.probe_media();
+        let use_fallback = self.uses_no_twcc_video_pacing();
+        self.update_no_twcc_pacing(now, admitted_paced_bytes, use_fallback);
+        let probe_media = probe_media.filter(|_| self.srtp_tx.is_some() && !use_fallback);
         let do_probe = probe_media.is_some();
         let bwe = self.bwe.as_mut()?;
 
@@ -512,11 +560,17 @@ impl Session {
         self.handle_rtp(now, header, message);
     }
 
-    pub fn handle_rtcp_receive(&mut self, now: Instant, message: &[u8], wake: &mut Wake) {
+    pub fn handle_rtcp_receive(
+        &mut self,
+        now: Instant,
+        message: &[u8],
+        on_nominated_route: bool,
+        wake: &mut Wake,
+    ) {
         // According to spec, the outer enclosing SRTCP packet should always be a SR or RR,
         // even if it's irrelevant and empty.
         // In practice I'm not sure that is happening, because libWebRTC hates empty packets.
-        if self.handle_rtcp(now, message, wake).is_none() {
+        if self.handle_rtcp(now, message, on_nominated_route, wake).is_none() {
             // Missing keys or failed authentication: no reports reached the session.
             wake.no_events();
             wake.no_timeout();
@@ -927,7 +981,13 @@ impl Session {
         header.has_padding && header.ext_vals.rid.is_none() && has_rtx && is_expected_rid
     }
 
-    fn handle_rtcp(&mut self, now: Instant, buf: &[u8], wake: &mut Wake) -> Option<()> {
+    fn handle_rtcp(
+        &mut self,
+        now: Instant,
+        buf: &[u8],
+        on_nominated_route: bool,
+        wake: &mut Wake,
+    ) -> Option<()> {
         let srtp: &mut SrtpContext = self.srtp_rx.as_mut()?;
         let unprotected = srtp.unprotect_rtcp(buf)?;
 
@@ -941,6 +1001,15 @@ impl Session {
             }
         }
 
+        let remb_sender = if on_nominated_route
+            && self.uses_no_twcc_video_pacing()
+            && self.has_no_twcc_pacing_scope()
+        {
+            self.sole_remb_video_sender()
+        } else {
+            None
+        };
+        let mut no_twcc_remb = None;
         let repair_rtt = self.current_repair_rtt(now);
         for fb in RtcpFb::from_rtcp(self.feedback_rx.drain(..)) {
             if let RtcpFb::AppSpecificFeedback(asf) = fb {
@@ -1022,6 +1091,14 @@ impl Session {
                 let Some(stream) = self.streams.stream_tx(&fb.ssrc()) else {
                     continue;
                 };
+                if remb_sender == Some(stream.ssrc())
+                    && let RtcpFb::Remb(report) = &fb
+                    && report.ssrcs.as_slice() == [*stream.ssrc()]
+                    && report.bitrate.is_finite()
+                    && report.bitrate >= MIN_FALLBACK_VIDEO_PACING_BPS as f32
+                {
+                    no_twcc_remb = Some((stream.ssrc(), Bitrate::from(report.bitrate as f64), now));
+                }
                 stream.handle_rtcp(now, fb, self.bounded_repair, repair_rtt);
             }
         }
@@ -1030,6 +1107,13 @@ impl Session {
         // doesn't do anything when BWE isn't configured.
         if need_configure_pacer {
             self.configure_pacer();
+        }
+
+        if let Some(remb) = no_twcc_remb
+            && let Some(pacing) = &mut self.no_twcc_pacing
+        {
+            pacing.remb = Some(remb);
+            self.update_no_twcc_pacing(now, 0, true);
         }
 
         if !may_move_timeout {
@@ -1300,7 +1384,14 @@ impl Session {
             crate::log_stat!("PACKET_SENT", header.ssrc, payload_size, kind);
         }
 
-        self.pacer.register_send(now, payload_size.into(), midrid);
+        // The fallback allowance and video REMB exclude unpaced streams.
+        // Keep the pacer send lifecycle, but do not debit their payload.
+        let pacing_bytes = if self.no_twcc_pacing.is_some() && stream.is_unpaced() {
+            DataSize::ZERO
+        } else {
+            payload_size.into()
+        };
+        self.pacer.register_send(now, pacing_bytes, midrid);
 
         if let Some(raw_packets) = &mut self.raw_packets {
             raw_packets.push_back(Box::new(RawPacket::RtpTx(header.clone(), buf.clone())));
@@ -1470,7 +1561,16 @@ impl Session {
             .then_some((route_started_at, rtt))
     }
 
+    pub(crate) fn clear_fallback_remb(&mut self, now: Instant) {
+        if let Some(pacing) = &mut self.no_twcc_pacing
+            && pacing.remb.take().is_some()
+        {
+            self.update_no_twcc_pacing(now, 0, self.uses_no_twcc_video_pacing());
+        }
+    }
+
     pub fn reset_bounded_bwe_path(&mut self, now: Instant) {
+        self.clear_fallback_remb(now);
         if self
             .bwe
             .as_mut()
@@ -1480,6 +1580,15 @@ impl Session {
             self.streams.set_probe_media(None);
             self.configure_pacer();
         }
+    }
+
+    fn sending_video_mids(&self) -> impl Iterator<Item = Mid> + '_ {
+        self.medias
+            .iter()
+            .filter(|media| {
+                media.kind().is_video() && media.direction().is_sending() && !media.stopped()
+            })
+            .map(Media::mid)
     }
 
     #[allow(dead_code)]
@@ -1501,6 +1610,11 @@ impl Session {
     }
 
     fn configure_pacer(&mut self) {
+        let has_active_media = self.has_active_outgoing_media();
+        if self.uses_no_twcc_video_pacing() {
+            self.pacer.set_padding_rate(Bitrate::ZERO);
+            return;
+        }
         let Some(bwe) = self.bwe.as_mut() else {
             return;
         };
@@ -1512,14 +1626,9 @@ impl Session {
         let is_overuse = bwe.is_overusing();
         let minimum = bwe.minimum_bitrate();
 
-        let bounded = bwe.is_bounded();
-        let has_active_media = self.has_active_outgoing_media();
-
-        if bounded {
+        if bwe.is_bounded() {
             if !has_active_media {
-                // A peer without negotiated TWCC cannot support this pacer.
-                // Preserve ordinary send behavior instead of pinning it to
-                // the conservative initial estimate for the whole session.
+                // Preserve the prior no-feedback behavior when no video is sending.
                 self.pacer = PacerImpl::null();
                 return;
             }
@@ -1535,6 +1644,86 @@ impl Session {
 
         self.pacer.set_padding_rate(result.padding_rate);
         self.pacer.set_pacing_rate(result.pacing_rate);
+    }
+
+    fn uses_no_twcc_video_pacing(&self) -> bool {
+        self.bwe.as_ref().is_some_and(Bwe::is_bounded)
+            && self.sending_video_mids().next().is_some()
+            && !self.medias.iter().any(|media| {
+                media.kind().is_video()
+                    && Self::probe_pt(media, &self.codec_config, None).is_some()
+            })
+    }
+
+    fn has_no_twcc_pacing_scope(&self) -> bool {
+        self.no_twcc_pacing.as_ref().is_some_and(|state| {
+            self.sending_video_mids().eq(state.video_mids.iter().copied())
+        })
+    }
+
+    fn update_no_twcc_pacing(&mut self, now: Instant, admitted_bytes: usize, use_fallback: bool) {
+        let Some(bwe) = &self.bwe else { return };
+        if !use_fallback {
+            if self.no_twcc_pacing.take().is_some() {
+                self.pacer.set_fractional_media_drain(false);
+                self.configure_pacer();
+                // Restore normal pacing debt immediately. Padding resumes
+                // through the ordinary feedback/configuration path.
+                self.pacer.set_padding_rate(Bitrate::ZERO);
+            }
+            return;
+        }
+
+        let initial = bwe.initial_bitrate();
+        if self.no_twcc_pacing.is_none() {
+            if matches!(self.pacer, PacerImpl::Null(_)) {
+                // An earlier no-video interval may have used the null pacer.
+                self.pacer = PacerImpl::congestion_limited(initial);
+            }
+            self.pacer.set_fractional_media_drain(true);
+            self.pacer.set_padding_rate(Bitrate::ZERO);
+            self.pacer.clear_probes();
+            self.streams.discard_send_padding();
+        }
+        if !self.has_no_twcc_pacing_scope() {
+            self.no_twcc_pacing = Some(NoTwccPacing {
+                video_mids: self.sending_video_mids().collect(),
+                ..Default::default()
+            });
+        }
+        let state = self.no_twcc_pacing.as_mut().unwrap();
+        state.observe_primary(now, admitted_bytes);
+        let remb = state.remb;
+        let nominal = self
+            .pacer_control
+            .calculate(false, state.nominal.unwrap_or(initial), false, Bitrate::ZERO)
+            .pacing_rate
+            .max(Bitrate::bps(MIN_FALLBACK_VIDEO_PACING_BPS));
+        let remb = remb.filter(|&(ssrc, _, at)| {
+            now.checked_duration_since(at)
+                .is_some_and(|age| age < REMB_PACING_MAX_AGE)
+                && self.sole_remb_video_sender() == Some(ssrc)
+        });
+        self.no_twcc_pacing.as_mut().unwrap().remb = remb;
+        self.pacer
+            .set_pacing_rate(remb.map_or(nominal, |(_, ceiling, _)| nominal.min(ceiling)));
+    }
+
+    fn sole_remb_video_sender(&self) -> Option<Ssrc> {
+        let mut video = self.sending_video_mids();
+        let mid = video.next()?;
+        if video.next().is_some() {
+            return None;
+        }
+        let media = self.media_by_mid(mid)?;
+        let accepts_remb = self.codec_config.params().iter().any(|params| {
+            !params.spec().codec.is_audio()
+                && params.fb_remb()
+                && (media.remote_pts().is_empty() || media.remote_pts().contains(&params.pt()))
+        });
+        accepts_remb
+            .then(|| self.streams.sole_primary_ssrc_tx(mid))
+            .flatten()
     }
 
     fn has_active_outgoing_media(&self) -> bool {
@@ -1700,12 +1889,208 @@ mod tests {
     use crate::rtp_::RtcpPacket;
 
     fn keyed_session() -> Session {
-        let mut session = Session::new(&RtcConfig::default());
+        keyed_session_with_config(&RtcConfig::default())
+    }
+
+    fn keyed_session_with_config(config: &RtcConfig) -> Session {
+        let mut session = Session::new(config);
         let crypto = crate::crypto::test_default_provider();
         let profile = SrtpProfile::AEAD_AES_128_GCM;
         let mat = KeyingMaterial::new(&vec![0; profile.keying_material_len()]);
         session.set_keying_material(mat, crypto, profile, true);
         session
+    }
+
+    fn test_rtcp(
+        session: &mut Session,
+        at: Instant,
+        reports: &[&dyn RtcpPacket],
+        on_nominated_route: bool,
+    ) {
+        let mut bytes = [0; 200];
+        let mut len = 0;
+        for report in reports {
+            len += report.write_to(&mut bytes[len..]);
+        }
+        let packet = session
+            .srtp_tx
+            .as_mut()
+            .unwrap()
+            .protect_rtcp(&bytes[..len]);
+        session
+            .handle_rtcp(at, &packet, on_nominated_route, &mut Readiness::idle().wake())
+            .unwrap();
+    }
+
+    #[test]
+    fn no_twcc_nominal_rate_and_remb_are_kept_separate() {
+        let start = Instant::now();
+        let mut disabled = keyed_session();
+        disabled.update_no_twcc_pacing(start, 100_000, true);
+        assert!(matches!(disabled.pacer, PacerImpl::Null(_)));
+        assert!(disabled.no_twcc_pacing.is_none());
+
+        let config = RtcConfig::default()
+            .enable_bwe(Some(Bitrate::kbps(950)))
+            .set_bounded_bwe_probing(true);
+        let mut session = keyed_session_with_config(&config);
+        let mid = "vid".into();
+        let ssrc = 42.into();
+        let no_feedback_video = |mid, index| {
+            Media::from_direct_api(mid, index, crate::media::MediaKind::Video, ExtensionMap::empty())
+        };
+        let mut legacy = keyed_session_with_config(
+            &RtcConfig::default().enable_bwe(Some(Bitrate::kbps(950))),
+        );
+        legacy.add_media(no_feedback_video(mid, 0));
+        assert!(!legacy.uses_no_twcc_video_pacing());
+
+        session.configure_pacer();
+        assert!(matches!(session.pacer, PacerImpl::Null(_)));
+        session.add_media(no_feedback_video(mid, 0));
+        session.streams.declare_stream_tx(ssrc, None, MidRid(mid, None));
+        session.mark_repair_route(start, true);
+        assert!(session.uses_no_twcc_video_pacing());
+        session.update_no_twcc_pacing(start, 240_000, true);
+        assert!(matches!(session.pacer, PacerImpl::LeakyBucket(_)));
+        for index in 1..=4 {
+            let at = start + Duration::from_millis(index * 100);
+            session.update_no_twcc_pacing(at, 37_500, true);
+            assert!(session.no_twcc_pacing.as_ref().unwrap().nominal.is_none());
+        }
+        let settled = start + Duration::from_millis(500);
+        session.update_no_twcc_pacing(settled, 37_500, true);
+        assert_eq!(
+            session.no_twcc_pacing.as_ref().unwrap().nominal,
+            Some(Bitrate::mbps(3))
+        );
+        assert_eq!(session.bwe.as_ref().unwrap().last_estimate(), Some(Bitrate::kbps(950)));
+
+        let remb = crate::rtp_::Remb {
+            sender_ssrc: 17.into(),
+            ssrc: 0.into(),
+            bitrate: 500_000.0,
+            ssrcs: vec![*ssrc],
+        };
+        let feedback = settled + Duration::from_millis(10);
+        test_rtcp(&mut session, feedback, &[&remb], false);
+        assert!(session.no_twcc_pacing.as_ref().unwrap().remb.is_none());
+        test_rtcp(&mut session, feedback + Duration::from_millis(1), &[&remb], true);
+        assert_eq!(
+            session.no_twcc_pacing.as_ref().unwrap().remb.map(|(_, rate, _)| rate),
+            Some(Bitrate::kbps(500))
+        );
+        for invalid in [0.0, 80.0, MIN_FALLBACK_VIDEO_PACING_BPS as f32 - 1.0] {
+            let invalid = crate::rtp_::Remb { bitrate: invalid, ..remb.clone() };
+            test_rtcp(&mut session, feedback + Duration::from_millis(2), &[&invalid], true);
+            assert_eq!(
+                session.no_twcc_pacing.as_ref().unwrap().remb.map(|(_, rate, _)| rate),
+                Some(Bitrate::kbps(500)),
+                "an unusable report cannot replace the valid cap"
+            );
+        }
+        let floor = crate::rtp_::Remb {
+            bitrate: MIN_FALLBACK_VIDEO_PACING_BPS as f32,
+            ..remb.clone()
+        };
+        test_rtcp(&mut session, feedback + Duration::from_millis(3), &[&floor], true);
+        assert_eq!(
+            session.no_twcc_pacing.as_ref().unwrap().remb.map(|(_, rate, _)| rate),
+            Some(Bitrate::bps(MIN_FALLBACK_VIDEO_PACING_BPS))
+        );
+
+        let new_route = feedback + Duration::from_millis(20);
+        session.mark_repair_route(new_route, true);
+        session.reset_bounded_bwe_path(new_route);
+        assert!(session.no_twcc_pacing.as_ref().unwrap().remb.is_none());
+        test_rtcp(&mut session, new_route + Duration::from_millis(1), &[&remb], false);
+        let pacing = session.no_twcc_pacing.as_ref().unwrap();
+        assert!(pacing.remb.is_none(), "a packet from the retired path must not restore its cap");
+        assert_eq!(pacing.nominal, Some(Bitrate::mbps(3)), "encoder demand survives path changes");
+        test_rtcp(&mut session, new_route + Duration::from_millis(2), &[&remb], true);
+        assert!(session.no_twcc_pacing.as_ref().unwrap().remb.is_some());
+
+        let other = "other".into();
+        let changed_scope = new_route + Duration::from_millis(5);
+        session.add_media(no_feedback_video(other, 1));
+        session.update_no_twcc_pacing(changed_scope, 0, true);
+        session.remove_media(other);
+        session.update_no_twcc_pacing(changed_scope, 0, true);
+        let pacing = session.no_twcc_pacing.as_ref().unwrap();
+        assert!(pacing.remb.is_none(), "returning to a single sender cannot restore its old cap");
+        assert!(pacing.nominal.is_none(), "a different outgoing MID set starts a fresh sample");
+        test_rtcp(&mut session, changed_scope + Duration::from_millis(1), &[&remb], true);
+        let pacing = session.no_twcc_pacing.as_ref().unwrap();
+        assert_eq!(pacing.remb.map(|(_, rate, _)| rate), Some(Bitrate::kbps(500)));
+        assert!(pacing.nominal.is_none(), "valid REMB cannot serve as offered demand");
+
+        let restart_at = changed_scope + Duration::from_millis(2);
+        session.clear_repair_route();
+        session.clear_fallback_remb(restart_at);
+        // Connected may re-open repair before Rtc consumes a fresh send nomination.
+        session.mark_repair_route(restart_at + Duration::from_millis(1), false);
+        test_rtcp(&mut session, restart_at + Duration::from_millis(1), &[&remb], false);
+        assert!(session.no_twcc_pacing.as_ref().unwrap().remb.is_none());
+        session.clear_repair_route();
+        test_rtcp(&mut session, restart_at + Duration::from_millis(3), &[&remb], true);
+        assert!(session.no_twcc_pacing.as_ref().unwrap().remb.is_some());
+    }
+
+    #[test]
+    fn no_twcc_sparse_offer_keeps_progress_and_expires_with_backlog() {
+        let config = RtcConfig::default()
+            .enable_bwe(Some(Bitrate::kbps(950)))
+            .set_bounded_bwe_probing(true);
+        let mut session = keyed_session_with_config(&config);
+        let mid = "vid".into();
+        let ssrc = 42.into();
+        let video = |mid| {
+            Media::from_direct_api(mid, 0, crate::media::MediaKind::Video, ExtensionMap::empty())
+        };
+        let pt = session
+            .codec_config
+            .params()
+            .iter()
+            .find(|params| params.spec().codec == crate::format::Codec::Vp8)
+            .unwrap()
+            .pt();
+        session.add_media(video(mid));
+        session.streams.declare_stream_tx(ssrc, None, MidRid(mid, None));
+        let start = Instant::now();
+        session.update_no_twcc_pacing(start, 8, true);
+        let sampled_at = start + Duration::from_secs(1);
+        session.update_no_twcc_pacing(sampled_at, 8, true);
+        assert_eq!(session.no_twcc_pacing.as_ref().unwrap().nominal, Some(Bitrate::bps(64)));
+
+        let first = sampled_at + Duration::from_millis(10);
+        let stream = session.streams.stream_tx(&ssrc).unwrap();
+        for (seq, bytes) in [(1u64, 8), (2, 1_200), (3, 1_200)] {
+            stream.write_rtp(crate::rtp::RtpWrite::new(pt, seq.into(), 0, first, vec![0; bytes]));
+        }
+        let mut readiness = Readiness::idle();
+        session.handle_timeout(first, &mut readiness.wake()).unwrap();
+        assert!(session.poll_packet(first).is_some());
+        let next = first + Duration::from_millis(40);
+        session.handle_timeout(next, &mut readiness.wake()).unwrap();
+        assert!(session.poll_packet(next).is_some(), "tiny demand must not stall byte-rounded debt");
+
+        let expired = sampled_at + Duration::from_millis(1_001);
+        session.update_no_twcc_pacing(expired, 0, true);
+        assert!(session.no_twcc_pacing.as_ref().unwrap().nominal.is_none());
+        assert!(session.streams.stream_tx(&ssrc).unwrap().queue_state(expired).snapshot.byte_size > 0);
+
+        for index in 0..=5 {
+            session.update_no_twcc_pacing(expired + Duration::from_millis(index * 100), 37_500, true);
+        }
+        assert_eq!(session.no_twcc_pacing.as_ref().unwrap().nominal, Some(Bitrate::mbps(3)));
+        let successor = "next".into();
+        session.remove_media(mid);
+        session.add_media(video(successor));
+        session.update_no_twcc_pacing(expired + Duration::from_millis(501), 240_000, true);
+        let pacing = session.no_twcc_pacing.as_ref().unwrap();
+        assert_eq!(pacing.video_mids, [successor]);
+        assert_eq!(pacing.nominal, None, "a successor must warm independently");
+        assert_eq!(pacing.sampled_bytes, 0, "its first key sets only the observation clock");
     }
 
     #[test]
@@ -1796,7 +2181,7 @@ mod tests {
         for mut session in [Session::new(&RtcConfig::default()), keyed_session()] {
             let before = session.poll_timeout();
             let mut readiness = Readiness::idle();
-            session.handle_rtcp_receive(Instant::now(), &[0; 32], &mut readiness.wake());
+            session.handle_rtcp_receive(Instant::now(), &[0; 32], true, &mut readiness.wake());
             assert!(!readiness.wants_events());
             assert!(!readiness.wants_timeout());
             assert_eq!(session.poll_timeout(), before);
@@ -1831,7 +2216,7 @@ mod tests {
             // Equal key material lets the local transmit context act as the peer.
             let packet = session.srtp_tx.as_mut().unwrap().protect_rtcp(&buf);
             let mut readiness = Readiness::idle();
-            session.handle_rtcp_receive(now, &packet, &mut readiness.wake());
+            session.handle_rtcp_receive(now, &packet, true, &mut readiness.wake());
             assert!(readiness.wants_events());
             assert_eq!(
                 readiness.wants_timeout(),
@@ -1857,7 +2242,7 @@ mod tests {
             .unwrap()
             .protect_rtcp(&[0x80, 201, 0, 1, 0, 0, 0, 1]);
         let mut readiness = Readiness::idle();
-        session.handle_rtcp_receive(Instant::now(), &packet, &mut readiness.wake());
+        session.handle_rtcp_receive(Instant::now(), &packet, true, &mut readiness.wake());
         assert!(readiness.wants_events());
         assert!(!readiness.wants_timeout());
         assert!(matches!(session.poll_event(), Some(Event::RawPacket(_))));

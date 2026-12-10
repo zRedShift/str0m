@@ -956,6 +956,7 @@ struct SendAddr {
     proto: net::Protocol,
     source: SocketAddr,
     destination: SocketAddr,
+    nomination_generation: Option<u64>,
 }
 
 /// Events produced by [`Rtc::poll_output()`].
@@ -1665,6 +1666,7 @@ impl Rtc {
             match e {
                 IceAgentEvent::IceRestart(_) => {
                     self.session.clear_repair_route();
+                    self.session.clear_fallback_remb(self.last_now);
                 }
                 IceAgentEvent::IceConnectionStateChange(v) => {
                     if matches!(v, IceConnectionState::Disconnected) {
@@ -1672,6 +1674,8 @@ impl Rtc {
                         self.session.reset_bounded_bwe_path(self.last_now);
                     } else if v.is_connected() && self.send_addr.is_some() {
                         self.session.mark_repair_route(self.last_now, false);
+                    } else if !v.is_connected() {
+                        self.session.clear_fallback_remb(self.last_now);
                     }
                     return Ok(Some(Output::Event(Event::IceConnectionStateChange(v))));
                 }
@@ -1688,6 +1692,7 @@ impl Rtc {
                     destination,
                 } => {
                     self.session.mark_repair_route(self.last_now, true);
+                    self.session.clear_fallback_remb(self.last_now);
                     if self.send_addr.as_ref().is_none_or(|previous| {
                         previous.proto != proto
                             || previous.source != source
@@ -1707,6 +1712,9 @@ impl Rtc {
                         proto,
                         source,
                         destination,
+                        nomination_generation: self
+                            .ice
+                            .nominated_send_route_generation(proto, source, destination),
                     });
                 }
             }
@@ -2224,6 +2232,7 @@ impl Rtc {
             dtls,
             session,
             readiness,
+            send_addr,
             ..
         } = self;
 
@@ -2245,7 +2254,25 @@ impl Rtc {
                 dtls.handle_receive(dtls_packet)?;
             }
             Rtp(rtp) => session.handle_rtp_receive(recv_time, rtp, &mut readiness.wake()),
-            Rtcp(rtcp) => session.handle_rtcp_receive(recv_time, rtcp, &mut readiness.wake()),
+            Rtcp(rtcp) => {
+                let on_nominated_route = send_addr.as_ref().is_some_and(|send| {
+                    send.proto == r.proto
+                        && send.source == r.destination
+                        && send.destination == r.source
+                        && ice.state().is_connected()
+                        && ice
+                            .nominated_send_route_generation(r.proto, r.destination, r.source)
+                            .is_some_and(|generation| {
+                                send.nomination_generation == Some(generation)
+                            })
+                });
+                session.handle_rtcp_receive(
+                    recv_time,
+                    rtcp,
+                    on_nominated_route,
+                    &mut readiness.wake(),
+                );
+            }
         }
 
         Ok(())

@@ -96,6 +96,8 @@ pub struct IceAgent {
     /// Currently nominated pair for sending. This is used to evaluate
     /// if we get a better candidate for [`IceAgentEvent::NominatedSend`].
     nominated_send: Option<PairId>,
+    /// Identifies the current nomination, including across ICE restarts.
+    nomination_generation: u64,
 
     /// Statistics counter for the agent.
     stats: IceAgentStats,
@@ -344,6 +346,7 @@ impl IceAgent {
             stun_server_queue: VecDeque::new(),
             discovered_recv: HashSet::new(),
             nominated_send: None,
+            nomination_generation: 0,
             stats: IceAgentStats::default(),
             timing_advance: Duration::from_millis(50),
             timing_config: StunTiming::default(),
@@ -1977,6 +1980,7 @@ impl IceAgent {
             let remote = best_prio.remote_candidate(&self.remote_candidates);
 
             self.nominated_send = Some(best_prio.id());
+            self.nomination_generation += 1;
             self.emit_event(IceAgentEvent::NominatedSend {
                 proto: local.proto(),
                 source: local.base(),
@@ -1996,6 +2000,24 @@ impl IceAgent {
     fn nominated_pair(&self) -> Option<&CandidatePair> {
         let id = self.nominated_send?;
         self.candidate_pairs.iter().find(|p| p.id() == id)
+    }
+
+    /// The generation of the current successful send nomination for these endpoints.
+    ///
+    /// This checks the live pair, independently of queued nomination events.
+    pub fn nominated_send_route_generation(
+        &self,
+        proto: Protocol,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> Option<u64> {
+        let pair = self.nominated_pair()?;
+        let local = pair.local_candidate(&self.local_candidates);
+        let selected = pair.state() == CheckState::Succeeded
+            && local.proto() == proto
+            && local.base() == source
+            && pair.remote_candidate(&self.remote_candidates).addr() == destination;
+        selected.then_some(self.nomination_generation)
     }
 
     /// The round-trip time of the most recent successful STUN binding
@@ -2959,6 +2981,95 @@ mod test {
         // is the only validation the pair will ever get, and it must be enough
         // for the remote address to count as viable.
         assert!(agent.has_viable_remote_candidate(ipv4_3()));
+    }
+
+    #[test]
+    fn nominated_route_tracks_ice_lite_restarts_before_event_delivery() {
+        let mut agent = new_test_agent();
+        agent.set_ice_lite(true);
+        agent.set_controlling(false);
+        let local = ipv4_1();
+        agent
+            .add_local_candidate(Candidate::host(local, "udp").unwrap())
+            .unwrap();
+        let mut now = Instant::now();
+        let mut previous = None;
+        let mut installed_generation = None;
+
+        for remote in [ipv4_3(), ipv4_4(), ipv4_4()] {
+            if let Some(old) = previous {
+                agent.ice_restart(IceCreds::new(), true);
+                assert_eq!(
+                    agent.nominated_send_route_generation(Protocol::Udp, local, old),
+                    None
+                );
+            }
+            let remote_creds = IceCreds::new();
+            agent.set_remote_credentials(remote_creds.clone());
+            let mut candidate = Candidate::host(remote, "udp").unwrap();
+            candidate.set_ufrag(&remote_creds.ufrag);
+            let priority = candidate.prio();
+            agent.add_remote_candidate(candidate);
+            agent.handle_timeout(now);
+
+            let username = format!("{}:{}", agent.local_credentials.ufrag, remote_creds.ufrag);
+            let request =
+                StunMessage::binding_request(&username, TransId::new(), true, 0, priority, true);
+            let bytes = serialize_stun_msg(request, &agent.local_credentials.pass);
+            assert!(agent.handle_packet(
+                now,
+                StunPacket {
+                    message: StunMessage::parse(&bytes).unwrap(),
+                    source: remote,
+                    destination: local,
+                    proto: Protocol::Udp,
+                }
+            ));
+            assert_eq!(
+                agent.nominated_send_route_generation(Protocol::Udp, local, remote),
+                None
+            );
+            now += Duration::from_millis(50);
+            agent.handle_timeout(now);
+
+            // Rtc returns Completed before processing the subsequent nomination.
+            let connection_event = iter::from_fn(|| agent.poll_event()).find(|event| {
+                matches!(
+                    event,
+                    IceAgentEvent::IceConnectionStateChange(IceConnectionState::Completed)
+                        | IceAgentEvent::NominatedSend { .. }
+                )
+            });
+            assert!(matches!(
+                connection_event,
+                Some(IceAgentEvent::IceConnectionStateChange(
+                    IceConnectionState::Completed
+                ))
+            ));
+            let generation = agent.nominated_send_route_generation(Protocol::Udp, local, remote);
+            assert!(generation.is_some());
+            assert_ne!(
+                generation, installed_generation,
+                "an unconsumed nomination is a new generation"
+            );
+            assert_eq!(
+                agent.nominated_send_route_generation(Protocol::Udp, ipv4_2(), remote),
+                None
+            );
+            if let Some(old) = previous.filter(|old| *old != remote) {
+                assert_eq!(
+                    agent.nominated_send_route_generation(Protocol::Udp, local, old),
+                    None
+                );
+            }
+            assert!(
+                matches!(agent.poll_event(), Some(IceAgentEvent::NominatedSend { source, destination, .. })
+                if source == local && destination == remote)
+            );
+            installed_generation = generation;
+            previous = Some(remote);
+            now += Duration::from_millis(50);
+        }
     }
 
     #[test]

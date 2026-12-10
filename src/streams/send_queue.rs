@@ -41,7 +41,8 @@ impl SendQueue {
         });
     }
 
-    pub fn handle_timeout(&mut self, now: Instant) {
+    pub fn handle_timeout(&mut self, now: Instant) -> usize {
+        let mut admitted_bytes = 0;
         for queued in self.queue.iter_mut().rev() {
             let pkt = &mut queued.packet;
             if pkt.timestamp != not_happening() {
@@ -50,8 +51,10 @@ impl SendQueue {
             } else {
                 pkt.timestamp = now;
                 self.total.increase(now, pkt.payload.len());
+                admitted_bytes += pkt.payload.len();
             }
         }
+        admitted_bytes
     }
 
     pub fn need_timeout(&self) -> bool {

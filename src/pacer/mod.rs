@@ -59,6 +59,12 @@ impl PacerImpl {
         }
     }
 
+    pub fn set_fractional_media_drain(&mut self, enabled: bool) {
+        if let PacerImpl::LeakyBucket(pacer) = self {
+            pacer.set_fractional_media_drain(enabled);
+        }
+    }
+
     pub fn check_probe_complete(&mut self, now: Instant) -> Option<TwccClusterId> {
         match self {
             PacerImpl::Null(_) => None,

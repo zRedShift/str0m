@@ -140,16 +140,17 @@ impl<'a> TryFrom<&'a [u8]> for Remb {
         let b19 = buf[15];
         let mut mantissa = ((b17 & 3) as u32) << 16 | (b18 as u32) << 8 | b19 as u32;
 
-        if mantissa != 0 {
+        let bitrate = if mantissa == 0 {
+            0.0
+        } else {
             // ieee754 requires an implicit leading bit
             while (mantissa & (MANTISSA_MAX + 1)) == 0 {
                 exp -= 1;
                 mantissa *= 2;
             }
-        }
-
-        // bitrate = mantissa * 2^exp
-        let bitrate = f32::from_bits(((exp as u32) << 23) | (mantissa & MANTISSA_MAX));
+            // bitrate = mantissa * 2^exp
+            f32::from_bits(((exp as u32) << 23) | (mantissa & MANTISSA_MAX))
+        };
 
         // `ssrcs_len` is attacker-controlled byte  (buf[12], 0..=255)
         // reject packets too short to hold that many trailing SSRC bytes.
@@ -220,6 +221,26 @@ mod tests {
 
         let packet = Remb::try_from(&input[4..]).unwrap();
         assert_eq!(expected, packet);
+    }
+
+    #[test]
+    fn zero_remb_decodes_as_zero() {
+        let report = Remb {
+            sender_ssrc: 1.into(),
+            ssrc: 0.into(),
+            bitrate: 0.0,
+            ssrcs: vec![42],
+        };
+        let mut output = [0; 64];
+        let len = report.write_to(&mut output);
+        assert_eq!(output[17..20], [0, 0, 0]);
+        let decoded = Remb::try_from(&output[4..len]).unwrap();
+        assert_eq!(decoded.bitrate, 0.0);
+
+        // A zero mantissa remains zero even with the largest wire exponent.
+        output[17] = 63 << 2;
+        let decoded = Remb::try_from(&output[4..len]).unwrap();
+        assert_eq!(decoded.bitrate, 0.0);
     }
 
     #[test]
@@ -300,9 +321,9 @@ mod tests {
         let output_len = packet.write_to(&mut output);
         assert_eq!(expected, output[0..output_len]);
 
-        // Finally, try unmarshalling one number higher than we used to be able to handle.
+        // Decode 2^70 (mantissa 128, exponent 63), beyond the u64 range.
         let input = [
-            143, 206, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 82, 69, 77, 66, 0, 188, 0, 0,
+            143, 206, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 82, 69, 77, 66, 0, 252, 0, 128,
         ];
         let packet = Remb::try_from(&input[4..]).unwrap();
         assert_eq!(f32::from_bits(0x62800000), packet.bitrate);

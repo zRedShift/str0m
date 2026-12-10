@@ -37,6 +37,8 @@ pub struct LeakyBucketPacer {
     next_poll_time: Option<(Instant, PacerReason)>,
     /// The current media debt.
     media_debt: DataSize,
+    /// Sub-byte credit carried between timeouts during video fallback pacing.
+    media_drain_remainder: Option<f64>,
     /// The current padding debt.
     padding_debt: DataSize,
     /// The longest the average packet can spend in the queue before we force it to be drained.
@@ -177,6 +179,7 @@ impl LeakyBucketPacer {
             last_emitted: None,
             next_poll_time: None,
             media_debt: DataSize::ZERO,
+            media_drain_remainder: None,
             padding_debt: DataSize::ZERO,
             queue_limit: DEFAULT_QUEUE_LIMIT,
             queue_states: vec![],
@@ -189,6 +192,14 @@ impl LeakyBucketPacer {
 
     pub(crate) fn limit_bursts_and_queue_drain(&mut self) {
         self.congestion_limited = true;
+    }
+
+    pub(crate) fn set_fractional_media_drain(&mut self, enabled: bool) {
+        if enabled {
+            self.media_drain_remainder.get_or_insert(0.0);
+        } else {
+            self.media_drain_remainder = None;
+        }
     }
 
     /// Start executing a probe cluster.
@@ -250,9 +261,17 @@ impl LeakyBucketPacer {
     }
 
     fn clear_debt(&mut self, elapsed: Duration) {
-        self.media_debt = self
-            .media_debt
-            .saturating_sub(self.adjusted_bitrate * elapsed);
+        let media_drain = if let Some(remainder) = &mut self.media_drain_remainder {
+            // At a 32 kb/s REMB cap, a 100 µs timeout pays 0.4 byte.
+            // Preserve that payment when more events arrive before a full byte.
+            let drained = *remainder + self.adjusted_bitrate.as_f64() * elapsed.as_secs_f64() / 8.0;
+            let whole_bytes = DataSize::bytes(drained as i64);
+            *remainder = if whole_bytes < self.media_debt { drained.fract() } else { 0.0 };
+            whole_bytes
+        } else {
+            self.adjusted_bitrate * elapsed
+        };
+        self.media_debt = self.media_debt.saturating_sub(media_drain);
         self.padding_debt = self
             .padding_debt
             .saturating_sub(self.padding_bitrate * elapsed);
@@ -510,6 +529,34 @@ mod test {
     use crate::rtp_::{DataSize, Mid, RtpHeader};
     use queue::{PacketKind, Queue, QueuedPacket};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn fallback_media_debt_drains_across_sub_byte_timeouts() {
+        let rate = Bitrate::kbps(32);
+        let tick = Duration::from_micros(100);
+        let packet = DataSize::bytes(1_200);
+        let mut pacer = LeakyBucketPacer::new(rate);
+        pacer.adjusted_bitrate = rate;
+        pacer.media_debt = packet;
+
+        pacer.clear_debt(tick);
+        assert_eq!(pacer.media_debt, packet, "ordinary pacing still rounds each tick");
+        pacer.set_fractional_media_drain(true);
+        for _ in 0..2_501 {
+            pacer.clear_debt(tick);
+        }
+        assert_eq!(pacer.media_debt, DataSize::bytes(200));
+
+        // Idle time cannot buy a future packet, and leaving fallback keeps whole-byte debt.
+        pacer.clear_debt(Duration::from_secs(1));
+        assert_eq!(pacer.media_drain_remainder, Some(0.0));
+        pacer.media_debt = packet;
+        pacer.clear_debt(tick);
+        pacer.set_fractional_media_drain(false);
+        pacer.clear_debt(tick);
+        assert_eq!(pacer.media_debt, packet);
+        assert_eq!(pacer.media_drain_remainder, None);
+    }
 
     #[test]
     fn probe_deadline_without_media_or_regular_padding() {

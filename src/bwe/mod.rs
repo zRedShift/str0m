@@ -110,6 +110,10 @@ impl Bwe {
         self.bwe.probe_control.bounded
     }
 
+    pub(crate) fn initial_bitrate(&self) -> Bitrate {
+        self.initial_bitrate
+    }
+
     pub fn reset_bounded_path(&mut self, now: Instant) -> bool {
         if !self.is_bounded() {
             return false;

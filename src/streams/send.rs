@@ -518,6 +518,10 @@ impl StreamTx {
         self.unpaced = Some(unpaced);
     }
 
+    pub(crate) fn is_unpaced(&self) -> bool {
+        self.unpaced.unwrap_or(true)
+    }
+
     /// Write RTP packet to a send stream.
     ///
     /// The write command carries the RTP payload and optional RTP metadata.
@@ -1337,7 +1341,7 @@ impl StreamTx {
         // The unpaced flag is set to a default value on first handle_timeout. The
         // default is to not pace audio. We unwrap default to "true" here to not
         // apply any pacing until we know what kind of content we are sending.
-        let unpaced = self.unpaced.unwrap_or(true);
+        let unpaced = self.is_unpaced();
 
         // Padding needs a known PT and either RTX or the non-media probe SSRC.
         let use_for_padding = self.padding_enabled();
@@ -1451,14 +1455,19 @@ impl StreamTx {
         &mut self,
         now: Instant,
         get_media: impl FnOnce() -> (&'a Media, &'a CodecConfig),
-    ) {
+    ) -> usize {
         // If kind is None, this is the first time we ever get a handle_timeout.
         if self.kind.is_none() {
             let (media, config) = get_media();
             self.on_first_timeout(media, config);
         }
 
-        self.send_queue.handle_timeout(now);
+        let admitted_bytes = self.send_queue.handle_timeout(now);
+        if self.is_unpaced() {
+            0
+        } else {
+            admitted_bytes
+        }
     }
 
     fn on_first_timeout(&mut self, media: &Media, config: &CodecConfig) {
@@ -1510,6 +1519,10 @@ impl StreamTx {
         self.rtx_cache.clear();
         self.resends.clear();
         self.resend_retry_at = None;
+        self.padding = 0;
+    }
+
+    pub(crate) fn discard_padding(&mut self) {
         self.padding = 0;
     }
 

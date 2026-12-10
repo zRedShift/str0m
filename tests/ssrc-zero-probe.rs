@@ -106,6 +106,179 @@ fn no_twcc_extension_no_probes() -> Result<(), RtcError> {
 }
 
 #[test]
+fn bounded_video_without_twcc_paces_offered_demand_and_resumes_feedback() -> Result<(), RtcError> {
+    bounded_video_without_twcc(false)
+}
+
+#[test]
+fn bounded_video_without_twcc_paces_through_unpaced_audio_twcc_and_remb() -> Result<(), RtcError> {
+    bounded_video_without_twcc(true)
+}
+
+fn bounded_video_without_twcc(audio_twcc: bool) -> Result<(), RtcError> {
+    common::init_log();
+    init_crypto_default();
+    let start = Instant::now();
+    let sender = Rtc::builder()
+        .set_rtp_mode(true)
+        .enable_raw_packets(true)
+        .enable_bwe(Some(Bitrate::kbps(950)))
+        .set_bounded_bwe_probing(true)
+        .set_bwe_pacing_factor(1.0)
+        .build(start);
+    let receiver = Rtc::builder().set_rtp_mode(true).build(start);
+    let (mut l, mut r) = connect_l_r_with_rtc(sender, receiver);
+    l.set_forced_time_advance(Duration::from_micros(100));
+    l.set_record_actual_input_clock();
+    let mut change = l.sdp_api();
+    let video = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+    let audio = audio_twcc.then(|| {
+        change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None)
+    });
+    let (offer, pending) = change.apply().unwrap();
+    let answer = r.sdp_api().accept_offer(offer)?;
+    let mut audio_line = false;
+    let answer = answer
+        .to_sdp_string()
+        .lines()
+        .filter(|line| {
+            if line.starts_with("m=") {
+                audio_line = line.starts_with("m=audio");
+            }
+            !line.contains("transport-wide-cc") || (audio_twcc && audio_line)
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n")
+        + "\r\n";
+    l.sdp_api()
+        .accept_answer(pending, str0m::change::SdpAnswer::from_sdp_string(&answer).unwrap())?;
+    r.direct_api().enable_twcc_feedback();
+    run(&mut l, &mut r, Duration::from_millis(100))?;
+    let pt = l.params_vp8().pt();
+    let audio_pt = l.params_opus().pt();
+    let original_ssrc = l.direct_api().stream_tx_by_mid(video, None).unwrap().ssrc();
+    let write = |l: &mut TestRtc, mid, first_seq: u64, count: u32, size, timestamp| {
+        let now = l.last;
+        let mut api = l.direct_api();
+        let stream = api.stream_tx_by_mid(mid, None).unwrap();
+        for index in 0..count {
+            let seq = (first_seq + u64::from(index)).into();
+            stream.write_rtp(
+                RtpWrite::new(pt, seq, timestamp, now, vec![1; size]).marker(index + 1 == count),
+            );
+        }
+    };
+    let write_audio = |l: &mut TestRtc, seq: u32| {
+        if let Some(audio) = audio {
+            let now = l.last;
+            // Synthetic 480 kb/s primary payload deliberately exceeds the
+            // mixed arm's video REMB and makes shared-debt starvation visible.
+            l.direct_api().stream_tx_by_mid(audio, None).unwrap().write_rtp(
+                RtpWrite::new(audio_pt, u64::from(seq).into(), seq * 480, now, vec![1; 600]),
+            );
+        }
+    };
+    let sent_bytes = |l: &TestRtc, ssrc, lo, hi| {
+        l.events.iter().filter_map(|(at, event)| {
+            let Event::RawPacket(packet) = event else { return None };
+            let RawPacket::RtpTx(header, packet) = packet.as_ref() else { return None };
+            (*at >= lo && *at < hi && header.ssrc == ssrc)
+                .then_some(packet.len() - header.header_len)
+        }).sum::<usize>()
+    };
+
+    let first = l.last;
+    write(&mut l, video, 1, 60, 1_200, 0);
+    run(&mut l, &mut r, Duration::from_millis(100))?;
+    let key_bytes = sent_bytes(&l, original_ssrc, first, first + Duration::from_millis(100));
+    assert!((2_400..18_000).contains(&key_bytes), "one keyframe must still use the conservative seed: {key_bytes}");
+    let key_sends: Vec<_> = l.events.iter().filter_map(|(at, event)| {
+        matches!(event, Event::RawPacket(packet) if matches!(packet.as_ref(),
+            RawPacket::RtpTx(header, _) if header.ssrc == original_ssrc && header.timestamp == 0
+        )).then_some(*at)
+    }).collect();
+    assert!(key_sends.windows(2).any(|pair| pair[1] - pair[0] >= Duration::from_millis(3)));
+
+    let source_start = l.last;
+    for frame in 1..=170 {
+        write(&mut l, video, 61 + u64::from(frame - 1) * 4, 4, 950, frame * 900);
+        write_audio(&mut l, frame);
+        run(&mut l, &mut r, Duration::from_millis(10))?;
+    }
+    let measured = sent_bytes(
+        &l,
+        original_ssrc,
+        source_start + Duration::from_millis(900),
+        source_start + Duration::from_millis(1_600),
+    );
+    assert!((244_000..300_000).contains(&measured), "3 Mb/s video must continue above the seed: {measured}");
+    assert_eq!(probes(&l), 0);
+    let unpaced_ssrc = audio.map(|mid| l.direct_api().stream_tx_by_mid(mid, None).unwrap().ssrc());
+    if let Some(ssrc) = unpaced_ssrc {
+        assert!(l.events.iter().any(|(_, event)| matches!(event, Event::RawPacket(packet)
+            if matches!(packet.as_ref(), RawPacket::RtpTx(header, _)
+                if header.ssrc == ssrc && header.ext_vals.transport_cc.is_some())
+        )));
+        assert!(l.events.iter().any(|(_, event)| matches!(event, Event::RawPacket(packet)
+            if matches!(packet.as_ref(), RawPacket::RtcpRx(str0m::rtp::rtcp::Rtcp::Twcc(_)))
+        )));
+    } else {
+        assert_no_twcc_estimates(&l);
+    }
+    assert!(!l.events.iter().any(|(_, event)| matches!(event, Event::RawPacket(packet)
+        if matches!(packet.as_ref(), RawPacket::RtpTx(header, _)
+            if header.has_padding || (header.ssrc == original_ssrc && header.ext_vals.transport_cc.is_some()))
+    )));
+
+    let cap = Bitrate::kbps(if audio_twcc { 32 } else { 500 });
+    r.direct_api().stream_rx_by_mid(video, None).unwrap().request_remb(cap);
+    run(&mut l, &mut r, Duration::from_millis(100))?;
+    assert!(l.events.iter().any(|(_, event)| matches!(event,
+        Event::EgressBitrateEstimate(BweKind::Remb { estimate, mid })
+            if *estimate == cap && *mid == video
+    )));
+    let capped = l.last;
+    // Enqueue more media to keep the pacer from emptying while measuring REMB.
+    write(&mut l, video, 741, 45, 950, 171 * 900);
+    if let Some(ssrc) = unpaced_ssrc {
+        for seq in 171..301 {
+            write_audio(&mut l, seq);
+            run(&mut l, &mut r, Duration::from_millis(10))?;
+        }
+        let until = capped + Duration::from_millis(1_300);
+        let video_bytes = sent_bytes(&l, original_ssrc, capped, until);
+        let audio_bytes = sent_bytes(&l, ssrc, capped, until);
+        assert!((1_900..7_000).contains(&video_bytes), "32 kb/s REMB must pace video without starving it: {video_bytes}");
+        assert!(audio_bytes >= 72_000, "unpaced Opus must continue under a video REMB: {audio_bytes}");
+    } else {
+        run(&mut l, &mut r, Duration::from_millis(250))?;
+        let capped_bytes = sent_bytes(&l, original_ssrc, capped, capped + Duration::from_millis(250));
+        assert!((9_000..20_000).contains(&capped_bytes), "fresh scoped REMB must cap paced media: {capped_bytes}");
+    }
+    l.events.clear();
+
+    let mut change = l.sdp_api();
+    change.set_direction(video, Direction::Inactive);
+    let feedback_video = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    let answer = r.sdp_api().accept_offer(offer)?;
+    l.sdp_api().accept_answer(pending, answer)?;
+    let feedback_ssrc = l.direct_api().stream_tx_by_mid(feedback_video, None).unwrap().ssrc();
+    for frame in 1..=12 {
+        write(&mut l, feedback_video, u64::from(frame), 1, 950, frame * 3_000);
+        run(&mut l, &mut r, Duration::from_millis(35))?;
+    }
+    assert!(l.events.iter().any(|(_, event)| matches!(event, Event::RawPacket(packet)
+        if matches!(packet.as_ref(), RawPacket::RtpTx(header, _)
+            if header.ssrc == feedback_ssrc && header.ext_vals.transport_cc.is_some())
+    )));
+    assert!(l.events.iter().any(|(_, event)| matches!(event, Event::RawPacket(packet)
+        if matches!(packet.as_ref(), RawPacket::RtcpRx(str0m::rtp::rtcp::Rtcp::Twcc(_)))
+    )));
+    Ok(())
+}
+
+#[test]
 fn idle_capacity_collapse_and_recovery() -> Result<(), RtcError> {
     let (mut l, mut r) = peers(true);
     l.direct_api().declare_media("aud".into(), MediaKind::Audio);

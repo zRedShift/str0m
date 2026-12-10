@@ -441,7 +441,7 @@ impl Streams {
         medias: &[Media],
         config: StreamTimeoutConfig<'_>,
         feedback: &mut VecDeque<Rtcp>,
-    ) {
+    ) -> usize {
         let StreamTimeoutConfig { codecs, intervals } = config;
 
         self.mids_to_report.clear(); // Clear for checking StreamRx.
@@ -474,6 +474,7 @@ impl Streams {
             }
         }
 
+        let mut admitted_paced_bytes = 0;
         for stream in self.streams_tx.values_mut() {
             let mid = stream.mid();
 
@@ -487,7 +488,7 @@ impl Streams {
             // The unwrap is okay because we cannot have StreamTx with a Mid without the corresponding Media.
             let get_media = move || (medias.iter().find(|m| m.mid() == mid).unwrap(), codecs);
 
-            stream.handle_timeout(now, get_media);
+            admitted_paced_bytes += stream.handle_timeout(now, get_media);
         }
 
         if now > self.rx_lookup_at() {
@@ -495,6 +496,7 @@ impl Streams {
                 .retain(|_, l| now - l.last_used <= RX_LOOKUP_EXPIRY);
             self.last_rx_lookup_cleanup = now;
         }
+        admitted_paced_bytes
     }
 
     pub(crate) fn poll_keyframe_request(&mut self) -> Option<KeyframeRequest> {
@@ -569,6 +571,12 @@ impl Streams {
             .collect()
     }
 
+    pub(crate) fn sole_primary_ssrc_tx(&self, mid: Mid) -> Option<Ssrc> {
+        let mut streams = self.streams_tx.values().filter(|stream| stream.mid() == mid);
+        let ssrc = streams.next()?.ssrc();
+        streams.next().is_none().then_some(ssrc)
+    }
+
     pub(crate) fn new_ssrc(&self) -> Ssrc {
         loop {
             // This new guarantees we never get SSRC 0 (reserved for BWE probes)
@@ -639,6 +647,13 @@ impl Streams {
             self.probe_tx.set_probe_media(mid, pt);
         }
         self.probe_media = media;
+    }
+
+    pub(crate) fn discard_send_padding(&mut self) {
+        self.set_probe_media(None);
+        for stream in self.streams_tx.values_mut() {
+            stream.discard_padding();
+        }
     }
 
     pub(crate) fn send_queue_states(
