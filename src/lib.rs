@@ -1140,7 +1140,7 @@ pub struct RtpEgressTag {
     pub payload_bytes: usize,
 }
 
-/// A raw TWCC receipt from the current authenticated ICE nomination.
+/// A raw TWCC receipt from a fresh authenticated packet on the current ICE nomination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RtpEgressFeedback {

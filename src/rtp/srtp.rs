@@ -69,6 +69,7 @@ impl SrtpContext {
                     rtp,
                     rtcp,
                     srtcp_index: 0,
+                    observed_srtcp_indices: Vec::new(),
                     sha1_hmac_provider,
                     rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
                     decrypt_warnings: DecryptWarnings::default(),
@@ -85,6 +86,7 @@ impl SrtpContext {
                     rtp,
                     rtcp,
                     srtcp_index: 0,
+                    observed_srtcp_indices: Vec::new(),
                     sha1_hmac_provider,
                     rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
                     decrypt_warnings: DecryptWarnings::default(),
@@ -101,6 +103,7 @@ impl SrtpContext {
                     rtp,
                     rtcp,
                     srtcp_index: 0,
+                    observed_srtcp_indices: Vec::new(),
                     sha1_hmac_provider,
                     rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
                     decrypt_warnings: DecryptWarnings::default(),
@@ -144,6 +147,7 @@ impl SrtpContext {
                     .create_cipher(rtcp_key, false),
             },
             srtcp_index,
+            observed_srtcp_indices: Vec::new(),
             sha1_hmac_provider: provider.sha1_hmac_provider,
             rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
             decrypt_warnings: DecryptWarnings::default(),
@@ -184,6 +188,7 @@ impl SrtpContext {
                     .create_cipher(rtcp_key, false),
             },
             srtcp_index,
+            observed_srtcp_indices: Vec::new(),
             sha1_hmac_provider: provider.sha1_hmac_provider,
             rx_scratch: Vec::with_capacity(RX_SCRATCH_CAPACITY),
             decrypt_warnings: DecryptWarnings::default(),
@@ -199,6 +204,9 @@ pub struct SrtpContext {
     rtcp: Derived,
     /// Counter for outgoing SRTCP packets.
     srtcp_index: u32,
+    // Only the egress evidence path needs a strictly advancing authenticated
+    // index. Keep this state for the entire receive key context.
+    observed_srtcp_indices: Vec<(u32, u32)>,
     /// SHA1-HMAC provider for AES_128_CM_SHA1_80 profile.
     sha1_hmac_provider: &'static dyn Sha1HmacProvider,
     /// Reusable scratch buffer for RTP decryption output. Reused across calls
@@ -559,6 +567,41 @@ impl SrtpContext {
     //
     //                  |--------------------------------------|
     //                              encrypted (aes)
+    pub(crate) fn unprotect_rtcp_for_egress_evidence(
+        &mut self,
+        buf: &[u8],
+    ) -> Option<(Vec<u8>, bool)> {
+        let payload = self.unprotect_rtcp(buf)?;
+        // The successful authentication above established the profile's
+        // packet length, clear sender SSRC and authenticated index bytes.
+        let index_end = match &self.rtcp {
+            Derived::Aes128CmSha1_80 { .. } => buf.len() - Aes128CmSha1_80::HMAC_TAG_LEN,
+            _ => buf.len(),
+        };
+        let index = index_end.checked_sub(SRTCP_INDEX_LEN)
+            .and_then(|start| buf.get(start..index_end))
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(|bytes| u32::from_be_bytes(bytes) & 0x7fff_ffff);
+        let sender = buf.get(4..8).and_then(|bytes| bytes.try_into().ok()).map(u32::from_be_bytes);
+        let (Some(index), Some(sender)) = (index, sender) else {
+            return Some((payload, false));
+        };
+        let fresh = if let Some((_, previous)) =
+            self.observed_srtcp_indices.iter_mut().find(|(known_sender, _)| *known_sender == sender)
+        {
+            let fresh = index > *previous;
+            *previous = (*previous).max(index);
+            fresh
+        } else if self.observed_srtcp_indices.len() < 32 {
+            self.observed_srtcp_indices.push((sender, index));
+            true
+        } else {
+            // Evicting an old sender would let its replay create a new window.
+            false
+        };
+        Some((payload, fresh))
+    }
+
     pub fn unprotect_rtcp(&mut self, buf: &[u8]) -> Option<Vec<u8>> {
         match &mut self.rtcp {
             Derived::Aes128CmSha1_80 { key, salt, dec, .. } => {

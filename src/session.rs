@@ -1076,7 +1076,7 @@ impl Session {
     ) -> Option<()> {
         self.invalidate_changed_video_recovery_binding();
         let srtp: &mut SrtpContext = self.srtp_rx.as_mut()?;
-        let unprotected = srtp.unprotect_rtcp(buf)?;
+        let (unprotected, fresh_evidence) = srtp.unprotect_rtcp_for_egress_evidence(buf)?;
         self.expire_video_recovery_probe(now);
 
         Rtcp::read_packet(&unprotected, &mut self.feedback_rx);
@@ -1109,7 +1109,7 @@ impl Session {
         }
 
         let repair_rtt = self.current_repair_rtt(now);
-        let observation_epoch = observe.as_ref().and_then(|_| self.egress_route_epoch());
+        let observation_epoch = observe.as_ref().filter(|_| fresh_evidence).and_then(|_| self.egress_route_epoch());
         for fb in RtcpFb::from_rtcp(self.feedback_rx.drain(..)) {
             if let RtcpFb::AppSpecificFeedback(asf) = fb {
                 self.pending_app_feedback = Some(AppSpecificFeedback {
@@ -2758,6 +2758,42 @@ mod tests {
         session
             .handle_rtcp(at, &packet, on_nominated_route, None, &mut Readiness::idle().wake())
             .unwrap();
+    }
+
+    #[test]
+    fn rtp_egress_feedback_requires_a_fresh_authenticated_srtcp_index() {
+        let now = Instant::now();
+        let mut session = keyed_session();
+        session.start_egress_observation(now);
+        let seq = 1u64.into();
+        session.twcc_tx_register.register_seq(TwccPacketId::new(seq), now, 800);
+        let mut receiver = TwccRecvRegister::new(16);
+        receiver.update_seq(seq, now + Duration::from_millis(20));
+        let report = receiver.build_report(80).unwrap();
+        let mut bytes = [0u8; 80];
+        let length = report.write_to(&mut bytes);
+        let initial = session.srtp_tx.as_mut().unwrap().protect_rtcp(&bytes[..length]);
+        let next = session.srtp_tx.as_mut().unwrap().protect_rtcp(&bytes[..length]);
+        let arrival = now + Duration::from_millis(40);
+        // Also track authenticated inputs without an observation witness.
+        session.handle_rtcp(arrival, &initial, false, None, &mut Readiness::idle().wake()).unwrap();
+        let mut observed = Vec::new();
+        let mut read = |session: &mut Session, packet: &[u8]| {
+            session.handle_rtcp(
+                arrival,
+                packet,
+                true,
+                Some(&mut |sample| observed.push(sample)),
+                &mut Readiness::idle().wake(),
+            )
+        };
+        assert!(read(&mut session, &[0; 32]).is_none());
+        assert!(read(&mut session, &initial).is_some());
+        assert!(read(&mut session, &next).is_some());
+        assert!(read(&mut session, &next).is_some());
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].transport_sequence, 1);
+        assert_eq!(Some(observed[0].route_epoch), session.egress_route_epoch());
     }
 
     #[test]
