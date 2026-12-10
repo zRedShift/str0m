@@ -1860,19 +1860,19 @@ impl Session {
     }
 
     pub(crate) fn update_egress_sdp(&mut self, sdp: &Sdp) {
-        // Media::remote_pts retains its originally negotiated list. For passive
-        // proof, use the actual accepted SDP for every subsequent change.
+        // The local SDP serializes the effective media PT list. A later remote
+        // SDP may narrow it, but a globally configured PT outside that list
+        // cannot prove delivery. Keep the latest remote format for accepted PTs.
         let codecs = sdp
             .media_lines
             .iter()
             .filter(|line| line.typ == MediaType::Video)
             .map(|line| {
                 let mid = line.mid();
-                let codecs = if line.direction().is_receiving()
-                    && self
-                        .media_by_mid(mid)
-                        .is_some_and(Self::has_egress_video_transport)
-                {
+                let media = self.media_by_mid(mid).filter(|media| {
+                    line.direction().is_receiving() && Self::has_egress_video_transport(media)
+                });
+                let codecs = if let Some(media) = media {
                     line.rtp_params()
                         .into_iter()
                         .filter_map(|remote| {
@@ -1882,7 +1882,10 @@ impl Session {
                                     && params.fb_transport_cc()
                                     && params.match_score(&remote).is_some()
                             });
-                            (line.pts.contains(&pt) && remote.fb_transport_cc() && compatible)
+                            (media.remote_pts().contains(&pt)
+                                && line.pts.contains(&pt)
+                                && remote.fb_transport_cc()
+                                && compatible)
                                 .then_some((pt, remote.spec()))
                         })
                         .collect()
@@ -2094,17 +2097,10 @@ impl Session {
             .max(self.egress_budget.route_started_at()?);
         let route_start = self.active_egress_first_twcc?;
         let first_seq = route_start.max(self.recovery_reset_first_twcc.unwrap_or(route_start));
-        let record = self
-            .twcc_tx_register
-            .recent_primary_video_ack(first_seq, first_send, now, media)?;
-        let witness = PrimaryAck {
-            mid: media.0,
-            pt: media.1,
-            seq: record.seq(),
-            sent_at: record.local_send_time(),
-        };
-        self.egress_budget
-            .acknowledges_current_primary(witness)
+        let witness = self.egress_budget.current_independent_primary(now)?;
+        ((witness.mid, witness.pt) == media
+            && witness.seq >= first_seq
+            && witness.sent_at >= first_send)
             .then_some(witness)
     }
 
@@ -3432,6 +3428,131 @@ mod tests {
     }
 
     #[test]
+    fn reoffer_does_not_authorize_globally_configured_b_outside_the_effective_answer() {
+        use crate::format::Codec;
+        use crate::rtp::RtpWrite;
+        use crate::sdp::SdpOffer;
+
+        let start = Instant::now();
+        let seed = Bitrate::mbps(1);
+        let a = Pt::from(114);
+        let mut config = RtcConfig::default()
+            .clear_codecs()
+            .enable_bwe(Some(seed))
+            .set_rtp_mode(true);
+        config.codec_config().add_h264(a, None, true, 0x640028);
+        config.codec_config().enable_vp8(true);
+        let b = config
+            .codec_config()
+            .params()
+            .iter()
+            .find(|p| p.spec().codec == Codec::Vp8)
+            .unwrap()
+            .pt();
+        assert_ne!(a, b);
+        let crypto = crate::crypto::test_default_provider();
+        let profile = SrtpProfile::AEAD_AES_128_GCM;
+
+        for initially_negotiated_b in [false, true] {
+            let mut local = config.clone().build(start);
+            let mut remote = config.clone().build(start);
+            let mut change = remote.sdp_api();
+            let mid = change.add_media(
+                crate::media::MediaKind::Video,
+                Direction::RecvOnly,
+                None,
+                None,
+                None,
+            );
+            let (mut offer, pending) = change.apply().unwrap();
+            let reoffer = SdpOffer::from_sdp_string(&offer.to_sdp_string()).unwrap();
+            if !initially_negotiated_b {
+                offer.retain_media_payload_types(mid, &[a]).unwrap();
+            }
+            let first_answer = local.sdp_api().accept_offer(offer).unwrap();
+            remote
+                .sdp_api()
+                .accept_answer(pending, first_answer)
+                .unwrap();
+            let second_answer = local.sdp_api().accept_offer(reoffer).unwrap();
+            let answered = second_answer
+                .media_lines
+                .iter()
+                .find(|line| line.mid() == mid)
+                .unwrap();
+            assert!(answered.pts.contains(&a));
+            assert_eq!(answered.pts.contains(&b), initially_negotiated_b);
+            assert!(main_payload_params(&local.session.codec_config, b).is_some());
+
+            let session = &mut local.session;
+            session.set_keying_material(
+                KeyingMaterial::new(&vec![0; profile.keying_material_len()]),
+                crypto,
+                profile,
+                true,
+            );
+            session.mark_new_egress_route(start);
+            let media = session.media_by_mid(mid).unwrap();
+            assert_eq!(
+                Session::probe_pt(media, &session.codec_config, Some(b)),
+                initially_negotiated_b.then_some(b)
+            );
+            let mut receiver = TwccRecvRegister::new(16);
+            for index in 0..8u64 {
+                let sent = start + Duration::from_millis(index * 100);
+                let seq = session.twcc;
+                let media = &session.medias[0];
+                let codecs = &session.codec_config;
+                let stream = session
+                    .streams
+                    .stream_tx_by_midrid(MidRid(mid, None))
+                    .unwrap();
+                stream.write_rtp(RtpWrite::new(
+                    b,
+                    (index + 1).into(),
+                    (index * 3_000) as u32,
+                    sent,
+                    vec![1; 800],
+                ));
+                stream.handle_timeout(sent, || (media, codecs));
+                session.update_queue_state(sent, None);
+                session
+                    .poll_packet(sent)
+                    .expect("globally configured B serializes");
+                assert_eq!(
+                    (&session.twcc_tx_register)
+                        .into_iter()
+                        .last()
+                        .unwrap()
+                        .primary_video(),
+                    Some((mid, b)),
+                );
+                receiver.update_seq(seq.into(), sent + Duration::from_millis(20));
+                recovery_rtcp(
+                    session,
+                    sent + Duration::from_millis(40),
+                    &[&receiver.build_report(80).unwrap()],
+                );
+            }
+            let now = start + Duration::from_millis(740);
+            assert_eq!(
+                session
+                    .current_video_egress_evidence(now, start, mid, Some(b))
+                    .is_some(),
+                initially_negotiated_b,
+            );
+            assert_eq!(
+                session.supports_video_recovery(mid, b),
+                initially_negotiated_b
+            );
+            assert_eq!(
+                session.can_request_video_recovery_probe(mid, b, seed, start, now),
+                initially_negotiated_b,
+            );
+        }
+    }
+
+    #[test]
     fn active_ordinary_probe_headroom_requires_current_nomination_and_independent_payload() {
         use crate::bwe_::{ProbeClusterConfig, ProbeKind};
         let start = Instant::now();
@@ -3975,6 +4096,116 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn legacy_recovery_admits_only_primary_from_a_scope_clean_report() {
+        let start = Instant::now();
+        let seed = Bitrate::mbps(1);
+        for mixed in [false, true] {
+            let config = RtcConfig::default().enable_bwe(Some(seed));
+            let mut session = keyed_session_with_config(&config);
+            let mid = Mid::from("vid");
+            let media = Media::from_direct_api(
+                mid,
+                0,
+                crate::media::MediaKind::Video,
+                session.exts.cloned_with_type(false),
+            );
+            let pt = Session::probe_pt(&media, &session.codec_config, None).unwrap();
+            let other = session
+                .codec_config
+                .params()
+                .iter()
+                .find(|params| {
+                    params.pt() != pt
+                        && Session::probe_pt(&media, &session.codec_config, Some(params.pt()))
+                            .is_some()
+                })
+                .unwrap()
+                .pt();
+            let codec = main_payload_params(&session.codec_config, pt)
+                .unwrap()
+                .spec();
+            session.add_media(media);
+            session.mark_new_egress_route(start);
+            let report = |session: &mut Session, sent, mixed| {
+                let mut receiver = TwccRecvRegister::new(8);
+                let first = session.twcc;
+                session.twcc += 2;
+                session
+                    .egress_budget
+                    .record_primary_send(mid, pt, codec, first.into());
+                let selected = TwccPacketId::new(first).with_primary_video(mid, pt);
+                let next = TwccPacketId::new(first + 1);
+                // Model a late different-PT record without changing the current
+                // send scope. The control keeps identical generic ACK input.
+                let companion = if mixed {
+                    next.with_primary_video(mid, other)
+                } else {
+                    next
+                };
+                let later = sent + Duration::from_millis(1);
+                session.twcc_tx_register.register_seq(selected, sent, 800);
+                session.twcc_tx_register.register_seq(companion, later, 800);
+                receiver.update_seq(first.into(), sent + Duration::from_millis(10));
+                receiver.update_seq((first + 1).into(), later + Duration::from_millis(10));
+                let received = sent + Duration::from_millis(30);
+                recovery_rtcp(session, received, &[&receiver.build_report(80).unwrap()]);
+                assert!(
+                    session
+                        .twcc_tx_register
+                        .recent_primary_video_ack(0u64.into(), sent, received, (mid, pt))
+                        .is_some(),
+                    "generic receipt must include the current selected ACK"
+                );
+                received
+            };
+
+            let admitted = report(&mut session, start, mixed);
+            assert!(
+                session
+                    .bwe
+                    .as_ref()
+                    .unwrap()
+                    .recovery_probe_target(seed, admitted)
+                    .is_some()
+            );
+            assert_eq!(
+                session.can_request_video_recovery_probe(mid, pt, seed, start, admitted),
+                !mixed,
+                "mixed={mixed}",
+            );
+            assert!(
+                session
+                    .recent_legacy_primary_ack(
+                        (mid, pt),
+                        start,
+                        admitted - Duration::from_millis(1)
+                    )
+                    .is_none(),
+                "proof must not be visible before the admitting receipt",
+            );
+
+            // Both arms arm with a clean witness. When it ages out, a raw
+            // newer selected ACK cannot stage a train unless its report qualified.
+            let armed = report(&mut session, start + Duration::from_millis(60), false);
+            assert!(session.request_video_recovery_probe(mid, pt, seed, start, armed));
+            let terminal = report(&mut session, start + Duration::from_millis(1_040), mixed);
+            assert!(
+                session
+                    .bwe
+                    .as_ref()
+                    .unwrap()
+                    .can_apply_recovery_rate(terminal)
+            );
+            session.stage_video_recovery(terminal, 1_200_000);
+            assert_eq!(
+                session.video_recovery_probe.unwrap().pending.is_some(),
+                !mixed,
+                "mixed={mixed}",
+            );
+        }
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum RecoveryConfirmationCase {
         Clean,
@@ -4107,6 +4338,13 @@ mod tests {
         let armed_at = start + Duration::from_millis(40);
         if case != WrongPtAtAdmission {
             new_primary(&mut session, &mut receiver, pt, start);
+        }
+        if matches!(case, WrongPtAtTerminal | NewerUnrelatedPt) {
+            recovery_rtcp(
+                &mut session,
+                start + Duration::from_millis(18),
+                &[&report(&mut receiver)],
+            );
         }
         if matches!(
             case,

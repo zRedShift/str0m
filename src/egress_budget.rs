@@ -106,7 +106,7 @@ pub(crate) struct EgressBudget {
     cost: [CostBin; HISTORY_BINS],
     primary_scope: HashMap<Mid, PrimaryScope>,
     negotiated_primary_codecs: HashMap<Mid, Vec<(Pt, CodecSpec)>>,
-    latest_independent_primary: Option<PrimaryAck>,
+    latest_independent_primary: Option<(PrimaryAck, Instant)>,
     latest_primary: Option<PrimaryAck>,
     latest: Option<Observation>,
     latest_decisive: Option<Observation>,
@@ -262,10 +262,15 @@ impl EgressBudget {
         if self.primary_is_fresh(primary, now)
             && self
                 .latest_independent_primary
-                .is_none_or(|previous| primary.seq > previous.seq)
+                .is_none_or(|(previous, _)| primary.seq > previous.seq)
         {
-            self.latest_independent_primary = Some(primary);
+            self.latest_independent_primary = Some((primary, now));
         }
+    }
+
+    pub(crate) fn current_independent_primary(&self, now: Instant) -> Option<PrimaryAck> {
+        let (primary, accepted_at) = self.latest_independent_primary?;
+        (accepted_at <= now && self.primary_is_fresh(primary, now)).then_some(primary)
     }
 
     pub(crate) fn observe(
@@ -310,12 +315,11 @@ impl EgressBudget {
         let witness = if evidence == EgressEstimateEvidence::ProbeHeadroom {
             // A probe's paced primary cannot corroborate its own measurement.
             // Keep the separately received ordinary primary on the same scope.
-            self.latest_independent_primary.filter(|independent| {
-                self.primary_is_fresh(*independent, now)
-                    && self.latest_primary.is_some_and(|primary| {
-                        (primary.mid, primary.pt) == (independent.mid, independent.pt)
-                            && self.acknowledges_current_primary(primary)
-                    })
+            self.current_independent_primary(now).filter(|independent| {
+                self.latest_primary.is_some_and(|primary| {
+                    (primary.mid, primary.pt) == (independent.mid, independent.pt)
+                        && self.acknowledges_current_primary(primary)
+                })
             })
         } else {
             primary

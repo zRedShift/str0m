@@ -1423,6 +1423,8 @@ impl TwccSendRegister {
         (received > 0).then(|| lost as f32 / (received + lost) as f32)
     }
 
+    // Fixtures use the raw receipt to distinguish transport accounting from proof.
+    #[cfg(test)]
     pub(crate) fn recent_primary_video_ack(
         &self,
         route_start: TwccSeq,
