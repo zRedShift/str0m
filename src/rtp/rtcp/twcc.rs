@@ -1220,7 +1220,7 @@ impl TwccSendRegister {
         twcc: Twcc,
         now: Instant,
     ) -> Option<impl Iterator<Item = &TwccSendRecord>> {
-        self.apply_report_on_route(twcc, now, false, |_| {})
+        self.apply_report_on_route(twcc, now, false, |_, _| {})
     }
 
     pub(crate) fn apply_report_on_route(
@@ -1228,7 +1228,7 @@ impl TwccSendRegister {
         twcc: Twcc,
         now: Instant,
         observe_route: bool,
-        mut on_new_nominated_loss: impl FnMut(&TwccSendRecord),
+        mut on_nominated_feedback: impl FnMut(&TwccSendRecord, Option<(Instant, u64)>),
     ) -> Option<impl Iterator<Item = &TwccSendRecord>> {
         if self.time_zero.is_none() {
             self.time_zero = Some(now);
@@ -1261,10 +1261,16 @@ impl TwccSendRegister {
             remote_recv_time: Option<Instant>,
             apply_report_counter: u64,
             observe_route: bool,
-            on_new_nominated_loss: &mut impl FnMut(&TwccSendRecord),
+            on_nominated_feedback: &mut impl FnMut(&TwccSendRecord, Option<(Instant, u64)>),
         ) -> bool {
             if r.seq() != seq {
                 return false;
+            }
+
+            if observe_route && let Some(remote_received_at) = remote_recv_time {
+                // Expose this raw timestamp before the BWE path carries over
+                // an earlier receipt, possibly from another receive path.
+                on_nominated_feedback(r, Some((remote_received_at, apply_report_counter)));
             }
 
             if observe_route
@@ -1275,7 +1281,7 @@ impl TwccSendRegister {
                 if r.egress_report.is_none() && remote_recv_time.is_none() {
                     // A generic ACK can suppress this record from the returned
                     // iterator. The nomination's first missing status still counts.
-                    on_new_nominated_loss(r);
+                    on_nominated_feedback(r, None);
                 }
                 r.egress_report = Some((now, remote_recv_time.is_some()));
             }
@@ -1311,7 +1317,7 @@ impl TwccSendRegister {
             first_instant,
             apply_report_counter,
             observe_route,
-            &mut on_new_nominated_loss,
+            &mut on_nominated_feedback,
         ) {
             problematic_seq = Some((first_record.seq(), first_seq_no));
         }
@@ -1329,7 +1335,7 @@ impl TwccSendRegister {
                 instant,
                 apply_report_counter,
                 observe_route,
-                &mut on_new_nominated_loss,
+                &mut on_nominated_feedback,
             ) {
                 problematic_seq = Some((record.seq(), seq));
             }
@@ -2379,7 +2385,7 @@ mod test {
         assert_eq!(generic.count(), 1);
         assert_eq!(register.recent_egress_loss(0.into(), start, start), None);
         let current = register
-            .apply_report_on_route(received(1, 1), start, true, |_| {})
+            .apply_report_on_route(received(1, 1), start, true, |_, _| {})
             .unwrap();
         assert_eq!(
             current
@@ -2395,10 +2401,47 @@ mod test {
 
         let later = start + Duration::from_millis(10);
         let repeated = register
-            .apply_report_on_route(received(1, 1), later, true, |_| {})
+            .apply_report_on_route(received(1, 1), later, true, |_, _| {})
             .unwrap();
         assert_eq!(repeated.count(), 0);
         assert_eq!(register.queue[1].egress_report, Some((start, true)));
+    }
+
+    #[test]
+    fn rtp_egress_feedback_keeps_the_raw_nominated_time_after_generic_ack() {
+        let now = Instant::now();
+        let mut register = TwccSendRegister::new(8);
+        register.register_seq(TwccPacketId::new(1u64), now, 800);
+        let mut generic = register.apply_report(received(1, 1), now).unwrap();
+        let generic_time = generic.next().unwrap().remote_recv_time().unwrap();
+        assert_eq!(generic.count(), 0);
+
+        let mut raw = Vec::new();
+        let mut nominated = received(1, 1);
+        nominated.reference_time += 1;
+        let arrival = now + Duration::from_millis(100);
+        let received_again = register
+            .apply_report_on_route(nominated.clone(), arrival, false, |_, _| {
+                panic!("a generic report must not emit nominated feedback")
+            })
+            .unwrap();
+        assert_eq!(received_again.count(), 0);
+        for _ in 0..2 {
+            let bwe = register
+                .apply_report_on_route(nominated.clone(), arrival, true, |record, ack| {
+                    let (raw_time, report) = ack.unwrap();
+                    raw.push((*record.seq(), raw_time, report));
+                })
+                .unwrap();
+            assert_eq!(bwe.count(), 0);
+        }
+        assert_eq!(
+            raw,
+            vec![
+                (1, generic_time + Duration::from_millis(64), 3),
+                (1, generic_time + Duration::from_millis(64), 4),
+            ]
+        );
     }
 
     #[test]

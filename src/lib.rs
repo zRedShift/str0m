@@ -1140,6 +1140,21 @@ pub struct RtpEgressTag {
     pub payload_bytes: usize,
 }
 
+/// A raw TWCC receipt from the current authenticated ICE nomination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RtpEgressFeedback {
+    /// Egress route epoch on this RTC instance.
+    pub route_epoch: u64,
+    /// Extended TWCC sequence of the outgoing RTP packet.
+    pub transport_sequence: u64,
+    /// Local serial of this TWCC report, for grouping its time deltas.
+    pub report: u64,
+    /// Receive time reconstructed from this report's receiver clock.
+    /// Compare deltas within one report. This clock is not the sender's clock.
+    pub remote_received_at: Instant,
+}
+
 pub use crate::pacer::PacerReason;
 
 /// The reason for the next [`Output::Timeout`].
@@ -2147,6 +2162,26 @@ impl Rtc {
     /// }
     /// ```
     pub fn handle_input(&mut self, input: Input) -> Result<(), RtcError> {
+        self.handle_input_inner(input, None)
+    }
+
+    /// Handle input and also report raw authenticated TWCC receipts from the
+    /// current nomination. Supply the callback only for the socket that
+    /// actually carried the nominated traffic. The caller joins receipts to
+    /// its own successful sends and deduplicates them independently of BWE.
+    pub fn handle_input_with_rtp_egress_feedback(
+        &mut self,
+        input: Input,
+        mut observe: impl FnMut(RtpEgressFeedback),
+    ) -> Result<(), RtcError> {
+        self.handle_input_inner(input, Some(&mut observe))
+    }
+
+    fn handle_input_inner(
+        &mut self,
+        input: Input,
+        observe: Option<&mut dyn FnMut(RtpEgressFeedback)>,
+    ) -> Result<(), RtcError> {
         if self.state == RtcState::Closed {
             return Ok(());
         }
@@ -2155,7 +2190,7 @@ impl Rtc {
         match input {
             Input::Timeout(now) => self.do_handle_timeout(now)?,
             Input::Receive(recv_time, r) => {
-                self.do_handle_receive(recv_time, r)?;
+                self.do_handle_receive(recv_time, r, observe)?;
                 self.do_handle_timeout(recv_time)?;
             }
         }
@@ -2282,7 +2317,12 @@ impl Rtc {
         Ok(())
     }
 
-    fn do_handle_receive(&mut self, recv_time: Instant, r: net::Receive) -> Result<(), RtcError> {
+    fn do_handle_receive(
+        &mut self,
+        recv_time: Instant,
+        r: net::Receive,
+        observe: Option<&mut dyn FnMut(RtpEgressFeedback)>,
+    ) -> Result<(), RtcError> {
         trace!("IN {:?}", r);
         use DatagramRecvInner::*;
 
@@ -2338,6 +2378,7 @@ impl Rtc {
                     recv_time,
                     rtcp,
                     on_nominated_route,
+                    observe,
                     &mut readiness.wake(),
                 );
             }

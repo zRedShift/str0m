@@ -45,7 +45,7 @@ use crate::stats::StatsSnapshot;
 use crate::streams::{RtpPacket, StreamTimeoutConfig, Streams};
 use crate::util::{Soonest, SystemTimeExt, already_happened, not_happening};
 use crate::{Reason, net};
-use crate::{RtcConfig, RtcError, RtpEgressTag};
+use crate::{RtcConfig, RtcError, RtpEgressFeedback, RtpEgressTag};
 
 /// Minimum interval between NACK polls. Per-packet retries also wait for RTT.
 /// Keep this high enough to avoid additional problems in very bad network conditions.
@@ -649,12 +649,13 @@ impl Session {
         now: Instant,
         message: &[u8],
         on_nominated_route: bool,
+        observe: Option<&mut dyn FnMut(RtpEgressFeedback)>,
         wake: &mut Wake,
     ) {
         // According to spec, the outer enclosing SRTCP packet should always be a SR or RR,
         // even if it's irrelevant and empty.
         // In practice I'm not sure that is happening, because libWebRTC hates empty packets.
-        if self.handle_rtcp(now, message, on_nominated_route, wake).is_none() {
+        if self.handle_rtcp(now, message, on_nominated_route, observe, wake).is_none() {
             // Missing keys or failed authentication: no reports reached the session.
             wake.no_events();
             wake.no_timeout();
@@ -1070,6 +1071,7 @@ impl Session {
         now: Instant,
         buf: &[u8],
         on_nominated_route: bool,
+        mut observe: Option<&mut dyn FnMut(RtpEgressFeedback)>,
         wake: &mut Wake,
     ) -> Option<()> {
         self.invalidate_changed_video_recovery_binding();
@@ -1107,6 +1109,7 @@ impl Session {
         }
 
         let repair_rtt = self.current_repair_rtt(now);
+        let observation_epoch = observe.as_ref().and_then(|_| self.egress_route_epoch());
         for fb in RtcpFb::from_rtcp(self.feedback_rx.drain(..)) {
             if let RtcpFb::AppSpecificFeedback(asf) = fb {
                 self.pending_app_feedback = Some(AppSpecificFeedback {
@@ -1140,10 +1143,27 @@ impl Session {
                         twcc,
                         now,
                         nominated,
-                        |record| {
+                        |record, receipt| {
+                            if receipt.is_some() && observation_epoch.is_none() {
+                                return;
+                            }
                             let fresh_current_send = egress_first.is_some_and(|seq| record.seq() >= seq)
                                 && now.checked_duration_since(record.local_send_time())
                                     .is_some_and(|age| age < EGRESS_EVIDENCE_MAX_AGE);
+                            if let Some((remote_received_at, report)) = receipt {
+                                if fresh_current_send
+                                    && let (Some(route_epoch), Some(observe)) =
+                                        (observation_epoch, observe.as_deref_mut())
+                                {
+                                    observe(RtpEgressFeedback {
+                                        route_epoch,
+                                        transport_sequence: *record.seq(),
+                                        report,
+                                        remote_received_at,
+                                    });
+                                }
+                                return;
+                            }
                             revoke_probe_headroom |= fresh_current_send
                                 && record.primary_video().is_none_or(|(mid, pt)| {
                                     self.egress_budget.acknowledges_current_primary(PrimaryAck {
@@ -2676,6 +2696,7 @@ mod tests {
                         sent + Duration::from_millis(40),
                         &packet,
                         true,
+                        None,
                         &mut readiness.wake(),
                     )
                     .unwrap();
@@ -2735,7 +2756,7 @@ mod tests {
             .unwrap()
             .protect_rtcp(&bytes[..len]);
         session
-            .handle_rtcp(at, &packet, on_nominated_route, &mut Readiness::idle().wake())
+            .handle_rtcp(at, &packet, on_nominated_route, None, &mut Readiness::idle().wake())
             .unwrap();
     }
 
@@ -2780,7 +2801,7 @@ mod tests {
             );
         };
 
-        let bad = session.handle_rtcp(start, &[0; 32], true, &mut Readiness::idle().wake());
+        let bad = session.handle_rtcp(start, &[0; 32], true, None, &mut Readiness::idle().wake());
         assert!(bad.is_none());
         for index in 0..=5 {
             send(
@@ -4764,7 +4785,7 @@ mod tests {
         for mut session in [Session::new(&RtcConfig::default()), keyed_session()] {
             let before = session.poll_timeout();
             let mut readiness = Readiness::idle();
-            session.handle_rtcp_receive(Instant::now(), &[0; 32], true, &mut readiness.wake());
+            session.handle_rtcp_receive(Instant::now(), &[0; 32], true, None, &mut readiness.wake());
             assert!(!readiness.wants_events());
             assert!(!readiness.wants_timeout());
             assert_eq!(session.poll_timeout(), before);
@@ -4799,7 +4820,7 @@ mod tests {
             // Equal key material lets the local transmit context act as the peer.
             let packet = session.srtp_tx.as_mut().unwrap().protect_rtcp(&buf);
             let mut readiness = Readiness::idle();
-            session.handle_rtcp_receive(now, &packet, true, &mut readiness.wake());
+            session.handle_rtcp_receive(now, &packet, true, None, &mut readiness.wake());
             assert!(readiness.wants_events());
             assert_eq!(
                 readiness.wants_timeout(),
@@ -4825,7 +4846,7 @@ mod tests {
             .unwrap()
             .protect_rtcp(&[0x80, 201, 0, 1, 0, 0, 0, 1]);
         let mut readiness = Readiness::idle();
-        session.handle_rtcp_receive(Instant::now(), &packet, true, &mut readiness.wake());
+        session.handle_rtcp_receive(Instant::now(), &packet, true, None, &mut readiness.wake());
         assert!(readiness.wants_events());
         assert!(!readiness.wants_timeout());
         assert!(matches!(session.poll_event(), Some(Event::RawPacket(_))));
