@@ -52,6 +52,8 @@ pub struct LeakyBucketPacer {
     probe_queue: VecDeque<ProbeClusterState>,
     /// Last completed probe cluster (to be consumed by check_probe_complete)
     completed_probe: Option<(TwccClusterId, usize)>,
+    /// End of the exclusive paced send window for a backlogged recovery train.
+    recovery_send_deadline: Option<Instant>,
     /// Gates poll_queue() until handle_timeout() is called after packet emission.
     needs_timeout_before_next_poll: bool,
 }
@@ -101,6 +103,10 @@ impl Pacer for LeakyBucketPacer {
 
         self.clear_debt(elapsed);
         self.maybe_update_adjusted_bitrate(now);
+        let recovery = self
+            .probe_queue
+            .front()
+            .is_some_and(|p| p.config().is_recovery_probe());
 
         // Freshly queued unpaced media can overtake a queue selected on an
         // earlier timeout, including the first video packet or probe padding.
@@ -114,10 +120,16 @@ impl Pacer for LeakyBucketPacer {
                     .map(|queued_at| (queued_at, q.midrid))
             })
             .min_by_key(|(queued_at, _)| *queued_at);
-        if let Some((queued_at, midrid)) = unpaced {
+        if let Some((queued_at, midrid)) = unpaced
+            && (queued_at <= now || !recovery)
+        {
             self.next_poll_queue = (queued_at <= now).then_some(midrid);
             self.next_poll_time = Some((queued_at, PacerReason::Unpaced));
             return None;
+        }
+
+        if recovery {
+            return self.handle_recovery(now, unpaced.map(|(at, _)| at));
         }
 
         if let Some(request) = self.maybe_create_padding_request(now) {
@@ -129,7 +141,7 @@ impl Pacer for LeakyBucketPacer {
             return None;
         }
 
-        let (next_poll_time_and_reason, queue) = self.next_poll(now)?;
+        let (next_poll_time_and_reason, queue) = self.next_poll(now, false)?;
 
         if now < next_poll_time_and_reason.0 {
             // We don't set this because between now and the neaxt poll, queue state can change such
@@ -179,6 +191,9 @@ impl Pacer for LeakyBucketPacer {
         if let Some(probe) = self.probe_queue.front_mut()
             && belongs_to_probe(probe.config(), from)
         {
+            if probe.config().is_recovery_probe() {
+                self.recovery_send_deadline.get_or_insert(now + PACING);
+            }
             probe.record_packet(now, packet_size);
         }
 
@@ -213,6 +228,7 @@ impl LeakyBucketPacer {
             next_poll_queue: None,
             probe_queue: VecDeque::new(),
             completed_probe: None,
+            recovery_send_deadline: None,
             needs_timeout_before_next_poll: true,
         }
     }
@@ -240,9 +256,17 @@ impl LeakyBucketPacer {
     }
 
     pub(crate) fn clear_probes(&mut self) {
+        if self.next_poll_queue == Some(MidRid(MID_PROBE, None)) {
+            self.next_poll_queue = None;
+        }
         self.probe_queue.clear();
         self.completed_probe = None;
+        self.recovery_send_deadline = None;
         self.request_immediate_timeout();
+    }
+
+    pub(crate) fn recovery_send_deadline(&self) -> Option<Instant> {
+        self.recovery_send_deadline
     }
 
     /// Get the cluster ID of the active probe, if any.
@@ -268,6 +292,7 @@ impl LeakyBucketPacer {
         if probe.is_complete(now) {
             let completed = (probe.config().cluster(), probe.packets_sent());
             self.probe_queue.pop_front();
+            self.recovery_send_deadline = None;
             return Some(completed);
         }
 
@@ -306,13 +331,21 @@ impl LeakyBucketPacer {
         log_pacer_padding_debt!(self.padding_debt.as_bytes_usize());
     }
 
-    fn next_poll(&self, now: Instant) -> Option<((Instant, PacerReason), Option<&QueueState>)> {
+    fn next_poll(
+        &self,
+        now: Instant,
+        recovery: bool,
+    ) -> Option<((Instant, PacerReason), Option<&QueueState>)> {
+        let eligible = |queue: &&QueueState| {
+            queue.snapshot.packet_count > 0
+                && (!recovery || (!queue.unpaced && queue.midrid.mid() != MID_PROBE))
+        };
         // If we have never sent before, do so immediately on an arbitrary non-empty queue.
         if self.last_emitted.is_none() {
             let mut queues = self
                 .queue_states
                 .iter()
-                .filter(|q| q.snapshot.packet_count > 0);
+                .filter(eligible);
 
             if let Some(queue) = queues.next() {
                 return Some(((now, PacerReason::FirstEver), Some(queue)));
@@ -323,7 +356,7 @@ impl LeakyBucketPacer {
             let non_empty_queues = self
                 .queue_states
                 .iter()
-                .filter(|q| q.snapshot.packet_count > 0);
+                .filter(eligible);
 
             // Send on the non-empty queue with the lowest priority that, was least recently
             // sent on.
@@ -369,6 +402,9 @@ impl LeakyBucketPacer {
             }
         }
 
+        if recovery {
+            return None;
+        }
         let any_queue_for_padding = self.queue_states.iter().any(|q| q.use_for_padding);
         if !any_queue_for_padding {
             return None;
@@ -454,6 +490,69 @@ impl LeakyBucketPacer {
             .padding_debt
             .min(self.padding_bitrate * MAX_DEBT_IN_TIME);
         log_pacer_padding_debt!(self.padding_debt.as_bytes_usize());
+    }
+
+    fn handle_recovery(
+        &mut self,
+        now: Instant,
+        next_audio: Option<Instant>,
+    ) -> Option<PaddingRequest> {
+        let fallback = MidRid(MID_PROBE, None);
+        self.next_poll_queue = None;
+        let ordinary = self
+            .next_poll(now, true)
+            .and_then(|(time, queue)| queue.map(|q| (time, q.midrid)));
+        let mut next = ordinary.map(|(time, midrid)| (time, Some(midrid)));
+        let dedicated = self
+            .queue_states
+            .iter()
+            .find(|q| q.use_for_padding && q.midrid == fallback)
+            .copied();
+        let within_window = self.recovery_send_deadline.is_some_and(|end| now < end);
+        let can_start = self.recovery_send_deadline.is_none()
+            && ordinary.is_none_or(|((at, _), _)| now >= at);
+        if dedicated.is_none() && within_window {
+            // Release ordinary media and let the session cancel the partial train.
+            self.recovery_send_deadline = Some(now);
+        }
+        if let Some(queue) = dedicated
+            && (can_start || within_window)
+        {
+            let probe = self.probe_queue.front_mut().expect("active recovery probe");
+            let due = probe.next_probe_time();
+            if now >= due {
+                let pending = queue.snapshot.packet_count > 0;
+                let padding = if pending { None } else { probe.next_packet(now) };
+                if pending || padding.is_some() {
+                    self.next_poll_queue = Some(fallback);
+                    return padding.map(|size| PaddingRequest {
+                        midrid: fallback,
+                        padding: size.as_bytes_usize(),
+                    });
+                }
+            }
+            if within_window {
+                // Only the recovery train spends paced slots in this window.
+                // Ready audio still takes the fast path and all sends debit media debt.
+                let end = self.recovery_send_deadline.expect("active recovery send window");
+                let wake = if due > now { due.min(end) } else { end };
+                next = Some(((wake, PacerReason::Probe2), None));
+            } else if due > now && next.is_none_or(|((at, _), _)| due < at) {
+                next = Some(((due, PacerReason::Probe2), None));
+            }
+        }
+        if let Some(at) = next_audio
+            && next.is_none_or(|((next_at, _), _)| at <= next_at)
+        {
+            next = Some(((at, PacerReason::Unpaced), None));
+        }
+        if let Some((time, queue)) = next {
+            self.next_poll_time = Some(time);
+            if now >= time.0 {
+                self.next_poll_queue = queue;
+            }
+        }
+        None
     }
 
     /// Optimistically attempt to create a padding request.
@@ -548,6 +647,127 @@ mod test {
     use crate::rtp_::{DataSize, Mid, RtpHeader};
     use queue::{PacketKind, Queue, QueuedPacket};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn backlogged_recovery_starts_in_a_due_media_slot_and_preserves_ready_audio() {
+        use crate::bwe_::ProbeKind;
+
+        let now = Instant::now();
+        let video = QueueState {
+            midrid: MidRid("video".into(), None),
+            unpaced: false,
+            use_for_padding: false,
+            snapshot: QueueSnapshot {
+                created_at: now,
+                first_unsent: Some(now),
+                byte_size: 24_000,
+                packet_count: 20,
+                priority: QueuePriority::Media,
+                ..Default::default()
+            },
+        };
+        let mut probe = QueueState {
+            midrid: MidRid(MID_PROBE, None),
+            use_for_padding: true,
+            snapshot: QueueSnapshot { created_at: now, ..Default::default() },
+            ..video
+        };
+        let mut pacer = LeakyBucketPacer::new(Bitrate::kbps(800));
+        pacer.limit_bursts_and_queue_drain();
+        assert!(pacer.handle_timeout(now, [video].into_iter()).is_none());
+        assert_eq!(pacer.poll_queue(), Some((video.midrid, None)));
+        pacer.register_send(now, DataSize::bytes(1_200), video.midrid);
+
+        let cluster = 9.into();
+        pacer.start_probe(ProbeClusterConfig::new(cluster, Bitrate::mbps(2), ProbeKind::Recovery { mid: video.midrid.mid() }));
+        assert!(pacer.handle_timeout(now, [probe, video].into_iter()).is_none());
+        assert!(pacer.poll_queue().is_none());
+        assert!(pacer.recovery_send_deadline().is_none());
+        let first = pacer.poll_timeout().0.unwrap();
+        assert_eq!(first, now + duration_ms(12));
+        let request = pacer.handle_timeout(first, [probe, video].into_iter()).unwrap();
+        assert_eq!(request.midrid, probe.midrid);
+        assert!(pacer.recovery_send_deadline().is_none());
+        assert_eq!(pacer.poll_queue(), Some((probe.midrid, Some(cluster))));
+        pacer.register_send(first, DataSize::bytes(240), probe.midrid);
+        assert_eq!(pacer.media_debt, DataSize::bytes(240));
+        probe.snapshot.packet_count = 1;
+        probe.snapshot.byte_size = request.padding - 240;
+        let audio_at = first + duration_ms(1);
+        let audio = QueueState {
+            midrid: MidRid("audio".into(), None),
+            unpaced: true,
+            snapshot: QueueSnapshot { first_unsent: Some(audio_at), packet_count: 1, ..video.snapshot },
+            ..video
+        };
+        assert!(pacer.handle_timeout(first + Duration::from_micros(100), [video, probe, audio].into_iter()).is_none());
+        assert_eq!(pacer.poll_timeout().0, Some(audio_at));
+        assert!(pacer.poll_queue().is_none(), "ordinary video cannot interleave");
+
+        assert!(pacer.handle_timeout(audio_at, [video, probe, audio].into_iter()).is_none());
+        assert_eq!(pacer.poll_queue(), Some((audio.midrid, None)));
+        pacer.register_send(audio_at, DataSize::bytes(120), audio.midrid);
+        let due = first + duration_ms(2);
+        assert!(pacer.handle_timeout(due, [video, probe].into_iter()).is_none());
+        assert_eq!(pacer.next_poll_queue, Some(probe.midrid));
+
+        let end = pacer.recovery_send_deadline().unwrap();
+        assert_eq!(end, first + PACING);
+        assert!(pacer.handle_timeout(end, [video, probe].into_iter()).is_none());
+        assert_eq!(pacer.poll_queue(), Some((video.midrid, None)));
+        pacer.register_send(end, DataSize::bytes(1_200), video.midrid);
+        pacer.clear_probes();
+        assert!(pacer.recovery_send_deadline().is_none());
+        assert!(pacer.poll_queue().is_none());
+    }
+
+    #[test]
+    fn recovery_window_also_excludes_video_queued_after_the_first_padding() {
+        use crate::bwe_::ProbeKind;
+
+        let now = Instant::now();
+        let video_mid = Mid::from("video");
+        let mut pacer = LeakyBucketPacer::new(Bitrate::mbps(1));
+        let cluster = 10.into();
+        pacer.start_probe(ProbeClusterConfig::new(
+            cluster, Bitrate::mbps(2), ProbeKind::Recovery { mid: video_mid },
+        ));
+        let probe = QueueState {
+            midrid: MidRid(MID_PROBE, None),
+            unpaced: false,
+            use_for_padding: true,
+            snapshot: QueueSnapshot::default(),
+        };
+        let padding = pacer.handle_timeout(now, [probe].into_iter()).unwrap();
+        assert_eq!(pacer.poll_queue(), Some((probe.midrid, Some(cluster))));
+        let sent = now + duration_ms(8);
+        pacer.register_send(sent, DataSize::bytes(240), padding.midrid);
+
+        let media_at = sent + Duration::from_micros(100);
+        let video = QueueState {
+            midrid: MidRid(video_mid, None),
+            use_for_padding: false,
+            snapshot: QueueSnapshot {
+                created_at: media_at,
+                first_unsent: Some(media_at),
+                byte_size: 1_200,
+                packet_count: 1,
+                priority: QueuePriority::Media,
+                ..Default::default()
+            },
+            ..probe
+        };
+        assert!(pacer.handle_timeout(media_at, [video, probe].into_iter()).is_none());
+        assert_eq!(pacer.recovery_send_deadline(), Some(sent + PACING));
+        assert_eq!(pacer.poll_timeout().0, Some(sent + duration_ms(2)));
+        assert!(pacer.poll_queue().is_none(), "video joined an active train");
+
+        let unavailable = QueueState { use_for_padding: false, ..probe };
+        assert!(pacer.handle_timeout(media_at, [video, unavailable].into_iter()).is_none());
+        assert_eq!(pacer.recovery_send_deadline(), Some(media_at));
+        pacer.clear_probes();
+        assert_eq!(pacer.poll_queue(), Some((video.midrid, None)));
+    }
 
     #[test]
     fn fallback_media_debt_drains_across_sub_byte_timeouts() {

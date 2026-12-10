@@ -560,7 +560,10 @@ impl Session {
             .filter(|probe| {
                 probe.pending.is_some() || self.pacer.active_cluster() == Some(probe.cluster)
             })
-            .map(|probe| probe.deadline)
+            .map(|probe| {
+                self.pacer.recovery_send_deadline()
+                    .map_or(probe.deadline, |end| end.min(probe.deadline))
+            })
     }
 
     fn expire_video_recovery_probe(&mut self, now: Instant) {
@@ -1564,6 +1567,9 @@ impl Session {
         }
 
         self.rtp_closing = true;
+        if self.video_recovery_probe.is_some() {
+            self.cancel_video_recovery_probe();
+        }
         self.clear_feedback();
         self.streams.reset_send_buffers();
 
@@ -1615,14 +1621,28 @@ impl Session {
     }
 
     fn poll_packet(&mut self, now: Instant) -> Option<DatagramSend> {
+        if self.active_video_recovery_probe().is_some() {
+            self.invalidate_changed_video_recovery_binding();
+            self.expire_video_recovery_probe(now);
+        }
         let srtp_tx = self.srtp_tx.as_mut()?;
 
         // Figure out which, if any, queue to poll
         // The cluster_id is captured by the pacer at poll time, before register_send() might clear it
         let (midrid, cluster_id) = self.pacer.poll_queue()?;
-        let stream = self.streams.stream_tx_by_midrid(midrid)?;
+        let selected_recovery = midrid == MidRid(MID_PROBE, None)
+            && self.video_recovery_probe.is_some_and(|probe| Some(probe.cluster) == cluster_id);
+        let Some(stream) = self.streams.stream_tx_by_midrid(midrid) else {
+            if selected_recovery {
+                self.cancel_video_recovery_probe();
+            }
+            return None;
+        };
         let Some(media) = self.medias.iter().find(|m| m.mid() == stream.mid()) else {
             trace!("Pacer pointed to mid {} which has no media", midrid.mid());
+            if selected_recovery {
+                self.cancel_video_recovery_probe();
+            }
             return None;
         };
         let buf = &mut self.poll_packet_buf;
@@ -1634,9 +1654,18 @@ impl Session {
         // TWCC might not be enabled for this m-line. Firefox do use TWCC, but not
         // for audio. This is indiciated via the SDP.
         let twcc_enabled = exts.id_of(Extension::TransportSequenceNumber).is_some();
+        if selected_recovery && !twcc_enabled {
+            self.cancel_video_recovery_probe();
+            return None;
+        }
         let twcc = twcc_enabled.then_some(&mut self.twcc);
 
-        let receipt = stream.poll_packet(now, exts, twcc, params, buf)?;
+        let Some(receipt) = stream.poll_packet(now, exts, twcc, params, buf) else {
+            if selected_recovery {
+                self.cancel_video_recovery_probe();
+            }
+            return None;
+        };
 
         let PacketReceipt {
             header,

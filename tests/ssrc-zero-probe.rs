@@ -403,6 +403,72 @@ fn legacy_recovery_withdraws_headroom_on_selected_video_pli() -> Result<(), RtcE
     legacy_recovery_revocation(true)
 }
 
+#[test]
+fn legacy_recovery_sends_a_dedicated_train_while_video_is_backlogged() -> Result<(), RtcError> {
+    let (mut l, mut r) = connected_peers();
+    r.direct_api().enable_twcc_feedback();
+    let audio = "aud".into();
+    let video = "vid".into();
+    for (mid, kind) in [(audio, MediaKind::Audio), (video, MediaKind::Video)] {
+        l.direct_api().declare_media(mid, kind);
+        r.direct_api().declare_media(mid, kind);
+    }
+    let video_ssrc = 4_243.into();
+    let audio_ssrc = 4_242.into();
+    l.direct_api().declare_stream_tx(video_ssrc, None, video, None);
+    l.direct_api().declare_stream_tx(audio_ssrc, None, audio, None);
+    let video_pt = l.params_vp8().pt();
+    let audio_pt = l.params_opus().pt();
+    let start = l.last;
+    for seq in 1..=10u64 {
+        let now = l.last;
+        l.direct_api().stream_tx(&video_ssrc).unwrap().write_rtp(RtpWrite::new(
+            video_pt, seq.into(), seq as u32 * 3_000, now, vec![1; 200],
+        ));
+        run(&mut l, &mut r, Duration::from_millis(35))?;
+    }
+
+    l.events.clear();
+    let now = l.last;
+    assert!(l.bwe().request_video_recovery_probe(video, video_pt, Bitrate::mbps(2), start, now));
+    for seq in 11..=42u64 {
+        l.direct_api().stream_tx(&video_ssrc).unwrap().write_rtp(RtpWrite::new(
+            video_pt, seq.into(), seq as u32 * 3_000, now, vec![1; 1_000],
+        ));
+    }
+    l.direct_api().stream_tx(&audio_ssrc).unwrap().write_rtp(RtpWrite::new(
+        audio_pt, 1.into(), 960, now, vec![1; 80],
+    ));
+    run(&mut l, &mut r, Duration::from_millis(400))?;
+
+    let sent: Vec<_> = l
+        .events
+        .iter()
+        .filter_map(|(at, event)| {
+            let Event::RawPacket(packet) = event else { return None };
+            let RawPacket::RtpTx(header, _) = packet.as_ref() else { return None };
+            Some((at, header.ssrc))
+        })
+        .collect();
+    let pads: Vec<_> = sent
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (_, ssrc))| (**ssrc == 0).then_some(idx))
+        .collect();
+    assert!(pads.len() >= 5, "the recovery train must complete with ordinary media queued");
+    let (first, last) = (pads[0], *pads.last().unwrap());
+    assert!(sent[..first].iter().any(|(_, ssrc)| *ssrc == audio_ssrc), "ready audio first");
+    assert!(sent[first..=last].iter().all(|(_, ssrc)| *ssrc != video_ssrc), "one paced grant");
+    assert!(sent[last + 1..].iter().any(|(_, ssrc)| *ssrc == video_ssrc), "ordinary media resumes");
+    assert!(*sent[last].0 - *sent[first].0 < Duration::from_millis(40));
+    assert!(
+        l.current_video_egress_evidence(l.last, start, video)
+            .is_some_and(|sample| sample.evidence == EgressEstimateEvidence::ProbeHeadroom),
+        "the train must provide complete feedback and a subsequent primary ACK"
+    );
+    Ok(())
+}
+
 fn legacy_recovery_revocation(request_keyframe: bool) -> Result<(), RtcError> {
     let (mut l, mut r) = connected_peers();
     r.direct_api().enable_twcc_feedback();

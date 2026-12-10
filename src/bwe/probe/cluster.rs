@@ -164,6 +164,9 @@ pub struct ProbeClusterState {
     /// Used to calculate actual send duration (first to last packet)
     last_packet_at: Option<Instant>,
 
+    /// Earliest recovery packet after accounting for the last departure.
+    recovery_next_send: Option<Instant>,
+
     /// When we last created a padding request
     /// Used to prevent creating multiple padding packets for the same instant
     last_padding_at: Instant,
@@ -178,6 +181,7 @@ impl ProbeClusterState {
             packets_sent: 0,
             started_at: None,
             last_packet_at: None,
+            recovery_next_send: None,
             last_padding_at: already_happened(),
         }
     }
@@ -210,7 +214,8 @@ impl ProbeClusterState {
         let probe_time = started_at + send_duration;
 
         let min_burst_time = self.last_padding_at + self.config.min_probe_delta();
-        probe_time.max(min_burst_time)
+        let next = probe_time.max(min_burst_time);
+        self.recovery_next_send.map_or(next, |after_departure| next.max(after_departure))
     }
 
     /// Check if the probe cluster is complete.
@@ -330,6 +335,15 @@ impl ProbeClusterState {
         // `next_probe_time()` enforces `min_probe_delta` from the first packet onwards.
         if self.started_at.is_none() {
             self.started_at = Some(now);
+        }
+        if self.config.is_recovery_probe() && self.config.target_bitrate > Bitrate::ZERO {
+            if self.packets_sent == 0 {
+                // A queued request may have waited behind ready audio.
+                self.started_at = Some(now);
+                self.last_padding_at = now;
+            }
+            // An overdue recovery packet earns no catch-up burst.
+            self.recovery_next_send = Some(now + size / self.config.target_bitrate);
         }
 
         self.bytes_sent += size;

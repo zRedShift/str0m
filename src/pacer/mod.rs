@@ -53,6 +53,13 @@ impl PacerImpl {
         }
     }
 
+    pub(crate) fn recovery_send_deadline(&self) -> Option<Instant> {
+        match self {
+            PacerImpl::Null(_) => None,
+            PacerImpl::LeakyBucket(pacer) => pacer.recovery_send_deadline(),
+        }
+    }
+
     pub fn clear_probes(&mut self) {
         if let PacerImpl::LeakyBucket(pacer) = self {
             pacer.clear_probes();
