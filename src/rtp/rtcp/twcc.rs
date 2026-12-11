@@ -1137,6 +1137,12 @@ impl TwccSendRecord {
         self.recv_report.as_ref().map(|r| r.local_recv_time)
     }
 
+    // An ACK on the nominated path must establish the timestamp that BWE
+    // uses. A later ACK cannot authorize an earlier generic timestamp.
+    pub(crate) fn first_ack_was_nominated(&self) -> bool {
+        self.recv_report.is_some_and(|report| report.first_ack_was_nominated)
+    }
+
     pub fn size(&self) -> usize {
         self.size as usize
     }
@@ -1174,6 +1180,7 @@ impl TwccSendRecord {
                 local_recv_time,
                 remote_recv_time,
                 apply_report_counter: 0,
+                first_ack_was_nominated: false,
             }),
             egress_report: None,
         }
@@ -1190,6 +1197,7 @@ pub struct TwccRecvReport {
 
     /// The invocation count of apply_report(). Used for filtering.
     apply_report_counter: u64,
+    first_ack_was_nominated: bool,
 }
 
 impl TwccSendRegister {
@@ -1322,12 +1330,19 @@ impl TwccSendRegister {
                 apply_report_counter
             };
 
-            // Carry over remote recv time if this packet was acked before.
+            // Carry over provenance along with the first received timestamp.
+            let first_ack_was_nominated = match r.recv_report {
+                Some(previous) if previous.remote_recv_time.is_some() => {
+                    previous.first_ack_was_nominated
+                }
+                _ => observe_route && remote_recv_time.is_some(),
+            };
             let remote_recv_time = r.remote_recv_time().or(remote_recv_time);
             let recv_report = TwccRecvReport {
                 local_recv_time: now,
                 remote_recv_time,
                 apply_report_counter,
+                first_ack_was_nominated,
             };
             r.recv_report = Some(recv_report);
 

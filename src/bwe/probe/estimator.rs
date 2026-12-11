@@ -93,6 +93,7 @@ struct ProbeEstimatorState {
     /// Number of packets included in this probe (received packets only).
     packet_count: usize,
     packets_sent: Option<usize>,
+    all_acks_nominated: bool,
 }
 
 impl ProbeEstimator {
@@ -267,6 +268,7 @@ impl ProbeEstimatorState {
             total_bytes: DataSize::ZERO,
             packet_count: 0,
             packets_sent: None,
+            all_acks_nominated: true,
         }
     }
 
@@ -308,6 +310,7 @@ impl ProbeEstimatorState {
 
         self.total_bytes += packet_size;
         self.packet_count += 1;
+        self.all_acks_nominated &= record.first_ack_was_nominated();
 
         true
     }
@@ -335,7 +338,7 @@ impl ProbeEstimatorState {
         Some(ProbeEstimate {
             config: self.config,
             bitrate,
-            complete_from: self.first_send_time.filter(|_| complete),
+            complete_from: self.first_send_time.filter(|_| complete && self.all_acks_nominated),
         })
     }
 

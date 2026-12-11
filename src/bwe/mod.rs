@@ -169,6 +169,10 @@ impl Bwe {
         }
     }
 
+    pub(crate) fn holds_recovery(&self) -> bool {
+        self.bwe.loss_controller.holds_recovery()
+    }
+
     pub(crate) fn can_apply_recovery_rate(&self, now: Instant) -> bool {
         self.bwe.feedback_allows_legacy_recovery(now)
     }

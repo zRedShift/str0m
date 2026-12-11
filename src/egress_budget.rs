@@ -100,6 +100,7 @@ pub(crate) struct EgressDecision {
 #[derive(Clone, Copy)]
 struct Observation {
     verification_cluster: Option<crate::rtp_::TwccClusterId>,
+    revalidated: bool,
     primary: PrimaryAck,
     measured_at: Instant,
     raw_bps: u32,
@@ -113,7 +114,7 @@ pub(crate) struct EgressBudget {
     cost: [CostBin; HISTORY_BINS],
     primary_scope: HashMap<Mid, PrimaryScope>,
     negotiated_primary_codecs: HashMap<Mid, Vec<(Pt, CodecSpec)>>,
-    latest_independent_primary: Option<(PrimaryAck, Instant)>,
+    latest_independent_primary: Option<(PrimaryAck, Instant, bool)>,
     latest_primary: Option<PrimaryAck>,
     latest: Option<Observation>,
     latest_decisive: Option<Observation>,
@@ -264,6 +265,14 @@ impl EgressBudget {
         }
     }
 
+    pub(crate) fn clear_revalidated_headroom(&mut self) {
+        for observation in [&mut self.latest, &mut self.latest_decisive] {
+            if observation.is_some_and(|value| value.revalidated) {
+                *observation = None;
+            }
+        }
+    }
+
     pub(crate) fn record(&mut self, now: Instant, kind: PacketKind, twcc: bool, size: usize) {
         // RTP without TWCC competes with the measured service but its bytes
         // cannot be deducted from an estimate of the tracked body domain.
@@ -278,26 +287,42 @@ impl EgressBudget {
         bin.bytes = bin.bytes.saturating_add(size as u64);
     }
 
-    pub(crate) fn remember_independent_primary(&mut self, primary: PrimaryAck, now: Instant) {
+    pub(crate) fn remember_independent_primary(
+        &mut self,
+        primary: PrimaryAck,
+        now: Instant,
+        authenticated: bool,
+    ) {
         if self.primary_is_fresh(primary, now)
             && self
                 .latest_independent_primary
-                .is_none_or(|(previous, _)| primary.seq > previous.seq)
+                .is_none_or(|(previous, _, _)| primary.seq > previous.seq)
         {
-            self.latest_independent_primary = Some((primary, now));
+            self.latest_independent_primary = Some((primary, now, authenticated));
         }
     }
 
     pub(crate) fn current_independent_primary(&self, now: Instant) -> Option<PrimaryAck> {
-        let (primary, accepted_at) = self.latest_independent_primary?;
+        let (primary, accepted_at, _) = self.latest_independent_primary?;
         (accepted_at <= now && self.primary_is_fresh(primary, now)).then_some(primary)
     }
 
+    #[cfg(test)]
     pub(crate) fn observe(
         &mut self,
         primary: Option<PrimaryAck>,
         now: Instant,
         decision: Option<EgressDecision>,
+    ) {
+        self.observe_feedback(primary, now, decision, false);
+    }
+
+    pub(crate) fn observe_feedback(
+        &mut self,
+        primary: Option<PrimaryAck>,
+        now: Instant,
+        decision: Option<EgressDecision>,
+        revalidated: bool,
     ) {
         let primary = primary.filter(|primary| {
             self.primary_is_fresh(*primary, now)
@@ -335,8 +360,10 @@ impl EgressBudget {
         let witness = if evidence == EgressEstimateEvidence::ProbeHeadroom {
             // A probe's paced primary cannot corroborate its own measurement.
             // Keep the separately received ordinary primary on the same scope.
+            let authenticated = self.latest_independent_primary
+                .is_some_and(|(_, _, authenticated)| authenticated);
             self.current_independent_primary(now).filter(|independent| {
-                self.latest_primary.is_some_and(|primary| {
+                (!revalidated || authenticated) && self.latest_primary.is_some_and(|primary| {
                     (primary.mid, primary.pt) == (independent.mid, independent.pt)
                         && self.acknowledges_current_primary(primary)
                 })
@@ -347,6 +374,7 @@ impl EgressBudget {
         let Some(witness) = witness else { return };
         let observation = Observation {
             verification_cluster: None,
+            revalidated,
             primary: witness,
             measured_at: now,
             raw_bps,
@@ -379,6 +407,7 @@ impl EgressBudget {
         // measured this rate or the window that incurred the deducted costs.
         let observation = Observation {
             verification_cluster,
+            revalidated: false,
             primary,
             measured_at,
             raw_bps,
@@ -544,7 +573,7 @@ mod tests {
             );
         }
         if let Some(primary) = primary {
-            budget.remember_independent_primary(primary, now);
+            budget.remember_independent_primary(primary, now, true);
         }
         budget.observe(primary, now, decision);
     }
