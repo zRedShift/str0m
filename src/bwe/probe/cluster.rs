@@ -100,6 +100,10 @@ impl ProbeClusterConfig {
         self
     }
 
+    pub(crate) fn uses_full_padding_tail(&self) -> bool {
+        self.full_padding_tail && self.target_bitrate * self.min_probe_delta <= MAX_PADDING_PACKET_SIZE
+    }
+
     /// Set a custom minimum probe delta (spacing constraint) for this probe.
     pub fn with_min_probe_delta(mut self, min_probe_delta: Duration) -> Self {
         self.min_probe_delta = min_probe_delta;
@@ -321,9 +325,7 @@ impl ProbeClusterState {
         // packet the same size as earlier padding. The estimator excludes
         // opposite endpoints on send and receive. Truncating only the last
         // packet can make identical timing look like receive-side saturation.
-        let needs_full_tail = self.config.full_padding_tail
-            && recommended_probe_size == MAX_PADDING_PACKET_SIZE
-            && bytes_remaining != DataSize::ZERO;
+        let needs_full_tail = self.config.uses_full_padding_tail() && bytes_remaining != DataSize::ZERO;
         let request_bytes = if needs_min_packets || needs_full_tail {
             MAX_PADDING_PACKET_SIZE
         } else {
@@ -406,7 +408,7 @@ mod test {
         for state in [&mut ordinary, &mut bounded] {
             state.test_set_state(DataSize::bytes(1440), 6, now);
         }
-        assert_eq!(ordinary.next_packet(ordinary.next_probe_time()), Some(DataSize::bytes(23)));
+        assert_eq!(ordinary.next_packet(ordinary.next_probe_time()), Some(DataSize::bytes(24)));
         let end = bounded.next_probe_time();
         let padding = bounded.next_packet(end).unwrap();
         assert_eq!(padding, MAX_PADDING_PACKET_SIZE);

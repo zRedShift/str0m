@@ -53,6 +53,10 @@ impl PacerImpl {
         }
     }
 
+    pub(crate) fn uses_full_probe_padding(&self) -> bool {
+        matches!(self, PacerImpl::LeakyBucket(pacer) if pacer.uses_full_probe_padding())
+    }
+
     pub(crate) fn recovery_send_deadline(&self) -> Option<Instant> {
         match self {
             PacerImpl::Null(_) => None,
