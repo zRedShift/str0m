@@ -36,6 +36,8 @@ pub struct ProbeClusterConfig {
     /// schedule probe packets more frequently than this.
     min_probe_delta: Duration,
 
+    /// Use a full final padding packet for low-rate bounded ALR probes.
+    full_padding_tail: bool,
     /// The kind of probe this is.
     kind: ProbeKind,
 }
@@ -75,6 +77,7 @@ impl ProbeClusterConfig {
             min_packet_count: 5,
             // WebRTC default for general probing (not initial/network-state): 2ms.
             min_probe_delta: Duration::from_millis(2),
+            full_padding_tail: false,
             kind,
         }
     }
@@ -89,6 +92,11 @@ impl ProbeClusterConfig {
     /// Set a custom minimum packet count for this probe.
     pub fn with_min_packet_count(mut self, min_packet_count: usize) -> Self {
         self.min_packet_count = min_packet_count;
+        self
+    }
+
+    pub(crate) fn with_full_padding_tail(mut self, enabled: bool) -> Self {
+        self.full_padding_tail = enabled;
         self
     }
 
@@ -307,9 +315,16 @@ impl ProbeClusterState {
         // Like BitrateProber::ProbeSent, completion requires both the byte and
         // packet thresholds. At low rates the byte target can fit in one packet;
         // keep sending bounded padding until the minimum packet count is met.
-        let request_bytes = if bytes_remaining == DataSize::ZERO
-            && self.packets_sent < self.config.min_packet_count
-        {
+        let needs_min_packets = bytes_remaining == DataSize::ZERO
+            && self.packets_sent < self.config.min_packet_count;
+        // At rates served by one padding packet at a time, keep the final
+        // packet the same size as earlier padding. The estimator excludes
+        // opposite endpoints on send and receive. Truncating only the last
+        // packet can make identical timing look like receive-side saturation.
+        let needs_full_tail = self.config.full_padding_tail
+            && recommended_probe_size == MAX_PADDING_PACKET_SIZE
+            && bytes_remaining != DataSize::ZERO;
+        let request_bytes = if needs_min_packets || needs_full_tail {
             MAX_PADDING_PACKET_SIZE
         } else {
             cmp::min(bytes_remaining, recommended_probe_size)
@@ -380,6 +395,23 @@ mod test {
             }
             self.last_packet_at = Some(now);
         }
+    }
+
+    #[test]
+    fn low_rate_bounded_probe_keeps_a_full_padding_tail() {
+        let now = Instant::now();
+        let config = ProbeClusterConfig::new(1.into(), Bitrate::bps(780_676), ProbeKind::PeriodicAlr);
+        let mut ordinary = ProbeClusterState::new(config);
+        let mut bounded = ProbeClusterState::new(config.with_full_padding_tail(true));
+        for state in [&mut ordinary, &mut bounded] {
+            state.test_set_state(DataSize::bytes(1440), 6, now);
+        }
+        assert_eq!(ordinary.next_packet(ordinary.next_probe_time()), Some(DataSize::bytes(23)));
+        let end = bounded.next_probe_time();
+        let padding = bounded.next_packet(end).unwrap();
+        assert_eq!(padding, MAX_PADDING_PACKET_SIZE);
+        bounded.record_packet(end, padding);
+        assert!(bounded.is_complete(end));
     }
 
     #[test]
