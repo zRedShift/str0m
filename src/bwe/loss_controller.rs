@@ -172,6 +172,13 @@ impl LossController {
         self.current_estimate.loss_limited_bandwidth = bandwidth_estimate;
     }
 
+    /// Keep the delay ceiling current when recovery applies a new delay estimate
+    /// between feedback reports. The loss history and instantaneous cap still apply.
+    pub(crate) fn apply_recovery_estimate(&mut self, delay_estimate: Bitrate) {
+        self.set_bandwidth_estimate(delay_estimate);
+        self.delay_based_estimate = delay_estimate;
+    }
+
     pub(crate) fn holds_recovery(&self) -> bool {
         self.state == LossControllerState::Decreasing
             && self.last_hold_info.timestamp > self.last_send_time_most_recent_observation
@@ -1138,6 +1145,35 @@ mod test {
         fn lost(&self) -> bool {
             self.lost
         }
+    }
+
+    #[test]
+    fn confirmed_recovery_replaces_the_cached_delay_ceiling() {
+        let now = Instant::now();
+        let old_delay = Bitrate::kbps(147);
+        let proved = Bitrate::kbps(214);
+        let mut bwe = super::super::Bwe::new(old_delay);
+        bwe.bwe.last_acked_feedback = Some(now);
+        bwe.bwe.delay_controller.apply_probe_rate(old_delay, now);
+
+        // Loss history activates both the cached delay estimate and the
+        // independent instantaneous loss bound.
+        let loss = &mut bwe.bwe.loss_controller;
+        loss.state = LossControllerState::Increasing;
+        loss.num_observations = 1;
+        loss.delay_based_estimate = old_delay;
+
+        assert_eq!(bwe.apply_recovery_rate(proved, now), Some(proved));
+        assert_eq!(bwe.last_estimate(), Some(proved));
+        assert_eq!(
+            bwe.bwe.loss_controller.loss_based_result().state,
+            LossControllerState::Increasing
+        );
+
+        let loss_bound = Bitrate::kbps(170);
+        bwe.bwe.loss_controller.cached_instant_upper_bound = Some(loss_bound);
+        assert_eq!(bwe.apply_recovery_rate(proved, now), Some(loss_bound));
+        assert_eq!(bwe.last_estimate(), Some(loss_bound));
     }
 
     #[test]

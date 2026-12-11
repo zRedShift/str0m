@@ -144,7 +144,7 @@ impl Bwe {
         if rate > self.last_estimate()? * 1.03 {
             self.bwe.delay_controller.apply_probe_rate(rate, now);
             if let Some(estimate) = self.bwe.delay_controller.last_estimate() {
-                self.bwe.loss_controller.set_bandwidth_estimate(estimate);
+                self.bwe.loss_controller.apply_recovery_estimate(estimate);
             }
             self.bwe.propagate_estimate();
         }
