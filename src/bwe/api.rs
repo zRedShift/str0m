@@ -92,6 +92,23 @@ impl<'a> Bwe<'a> {
         m.no_events();
     }
 
+    /// Apply an upper limit to ordinary pacing on the current bounded BWE route.
+    ///
+    /// This can only reduce the ordinary pacing and padding rates. The bandwidth
+    /// estimate, probe rate and unpaced media keep their own controls.
+    /// The minimum ceiling is 1 kbit/s to support nonempty ordinary padding bursts.
+    /// Supply the current epoch from [`Rtc::egress_route_epoch()`]. A stale route
+    /// cannot set or clear the limit. A new route or disconnect clears it.
+    pub fn set_ordinary_pacing_ceiling(&mut self, route_epoch: u64, ceiling: Option<Bitrate>) -> bool {
+        if self.0.state != crate::RtcState::Alive || self.0.egress_route_epoch() != Some(route_epoch) {
+            return false;
+        }
+        let mut rtc = self.0.mutate();
+        let accepted = rtc.session.set_ordinary_pacing_ceiling(route_epoch, ceiling);
+        rtc.no_events();
+        accepted
+    }
+
     /// Attempt one paced recovery measurement on the specified outbound video.
     ///
     /// This uses the ordinary pacer and leaves its startup rate and bitrate

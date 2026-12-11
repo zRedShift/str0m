@@ -1402,6 +1402,7 @@ impl Rtc {
     /// assert!(!rtc.is_alive());
     /// ```
     pub fn disconnect(&mut self) {
+        self.session.clear_ordinary_pacing_ceiling();
         self.state = RtcState::Closed;
     }
 

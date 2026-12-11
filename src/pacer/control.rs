@@ -15,6 +15,16 @@ pub(crate) struct PacingResult {
     pub pacing_rate: Bitrate,
 }
 
+impl PacingResult {
+    pub fn limit(self, ceiling: Option<Bitrate>) -> Self {
+        let Some(ceiling) = ceiling else { return self };
+        Self {
+            padding_rate: self.padding_rate.min(ceiling),
+            pacing_rate: self.pacing_rate.min(ceiling),
+        }
+    }
+}
+
 /// Controls the pacing and padding rates.
 pub(crate) struct PacerControl {
     factor: f64,
@@ -81,6 +91,19 @@ mod test {
         let r = c.calculate(false, estimate, false, Bitrate::mbps(2));
 
         assert_eq!(r.padding_rate, Bitrate::ZERO);
+    }
+
+    #[test]
+    fn ordinary_ceiling_only_lowers_pacing_and_padding() {
+        let control = PacerControl::new(1.0);
+        let ceiling = Some(Bitrate::kbps(320));
+        let paced = control.calculate(true, Bitrate::kbps(450), false, Bitrate::kbps(350)).limit(ceiling);
+        assert_eq!(paced.pacing_rate, Bitrate::kbps(320));
+        assert_eq!(paced.padding_rate, Bitrate::kbps(320));
+
+        let paced = control.calculate(true, Bitrate::kbps(180), true, Bitrate::kbps(350)).limit(ceiling);
+        assert_eq!(paced.pacing_rate, Bitrate::kbps(180));
+        assert_eq!(paced.padding_rate, Bitrate::ZERO);
     }
 
     #[test]

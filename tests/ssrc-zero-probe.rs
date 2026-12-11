@@ -9,6 +9,27 @@ mod common;
 use common::{TestRtc, connect_l_r_with_rtc, init_crypto_default, progress};
 
 #[test]
+fn ordinary_pacing_ceiling_requires_an_open_nomination() -> Result<(), RtcError> {
+    init_crypto_default();
+    let now = Instant::now();
+    let mut sender = Rtc::builder()
+        .enable_bwe(Some(Bitrate::mbps(2)))
+        .set_bounded_bwe_probing(true)
+        .build(now);
+    let cap = Some(Bitrate::kbps(550));
+    assert!(!sender.bwe().set_ordinary_pacing_ceiling(1, cap));
+    let (mut sender, mut receiver) = connect_l_r_with_rtc(sender, Rtc::new(now));
+    run(&mut sender, &mut receiver, Duration::from_millis(250))?;
+    let epoch = sender.egress_route_epoch().expect("installed live nomination");
+    assert!(sender.bwe().set_ordinary_pacing_ceiling(epoch, cap));
+    sender.close()?;
+    assert!(!sender.bwe().set_ordinary_pacing_ceiling(epoch, cap));
+    sender.disconnect();
+    assert!(!sender.bwe().set_ordinary_pacing_ceiling(epoch, None));
+    Ok(())
+}
+
+#[test]
 fn direct_audio_only_before_media() -> Result<(), RtcError> {
     let (mut l, mut r) = peers(true);
     l.direct_api().declare_media("aud".into(), MediaKind::Audio);

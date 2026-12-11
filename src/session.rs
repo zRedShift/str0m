@@ -132,6 +132,7 @@ pub(crate) struct Session {
     /// A pacer for sending RTP at specific rate.
     pacer: PacerImpl,
     pacer_control: PacerControl,
+    ordinary_pacing_ceiling: Option<Bitrate>,
 
     // temporary buffer when getting the next (unencrypted) RTP packet from Media line.
     poll_packet_buf: Vec<u8>,
@@ -311,6 +312,7 @@ impl Session {
             enable_twcc_feedback: false,
             pacer,
             pacer_control: PacerControl::new(config.bwe_pacing_factor),
+            ordinary_pacing_ceiling: None,
             poll_packet_buf: vec![0; 2000],
             pending_packet: None,
             media_bytes_rx: 0,
@@ -1590,6 +1592,7 @@ impl Session {
         }
 
         self.rtp_closing = true;
+        self.clear_ordinary_pacing_ceiling();
         if self.video_recovery_probe.is_some() {
             self.cancel_video_recovery_probe();
         }
@@ -1971,6 +1974,7 @@ impl Session {
         self.egress_measurement = None;
         self.egress_probe_epochs.clear();
         self.egress_budget.start_route(now);
+        self.clear_ordinary_pacing_ceiling();
     }
 
     pub(crate) fn clear_egress_observation(&mut self) {
@@ -1980,11 +1984,35 @@ impl Session {
         self.egress_measurement = None;
         self.egress_probe_epochs.clear();
         self.egress_budget.clear_observation();
+        self.clear_ordinary_pacing_ceiling();
     }
 
     pub(crate) fn egress_route_epoch(&self) -> Option<u64> {
         self.egress_first_twcc?;
         self.egress_budget.route_epoch()
+    }
+
+    pub(crate) fn set_ordinary_pacing_ceiling(&mut self, epoch: u64, ceiling: Option<Bitrate>) -> bool {
+        if self.rtp_closing
+            || self.egress_route_epoch() != Some(epoch)
+            || !self.bwe.as_ref().is_some_and(Bwe::is_bounded)
+            || ceiling.is_some_and(|rate| {
+                !rate.is_valid() || rate < Bitrate::kbps(1) || self.uses_no_twcc_video_pacing()
+            })
+        {
+            return false;
+        }
+        if self.ordinary_pacing_ceiling != ceiling {
+            self.ordinary_pacing_ceiling = ceiling;
+            self.configure_pacer();
+        }
+        true
+    }
+
+    pub(crate) fn clear_ordinary_pacing_ceiling(&mut self) {
+        if self.ordinary_pacing_ceiling.take().is_some() {
+            self.configure_pacer();
+        }
     }
 
     fn probe_proof_is_current(&self, cluster: TwccClusterId) -> bool {
@@ -2375,7 +2403,8 @@ impl Session {
         // Calculate pacing and padding rates
         let result =
             self.pacer_control
-                .calculate(has_active_media, current_estimate, is_overuse, minimum);
+                .calculate(has_active_media, current_estimate, is_overuse, minimum)
+                .limit(self.ordinary_pacing_ceiling);
 
         self.pacer.set_padding_rate(result.padding_rate);
         self.pacer.set_pacing_rate(result.pacing_rate);
@@ -2641,6 +2670,36 @@ mod tests {
         let mat = KeyingMaterial::new(&vec![0; profile.keying_material_len()]);
         session.set_keying_material(mat, crypto, profile, true);
         session
+    }
+
+    #[test]
+    fn ordinary_pacing_ceiling_is_bound_to_the_current_route() {
+        let now = Instant::now();
+        let config = RtcConfig::default()
+            .enable_bwe(Some(Bitrate::mbps(2)))
+            .set_bounded_bwe_probing(true);
+        let mut session = keyed_session_with_config(&config);
+        let cap = Some(Bitrate::kbps(550));
+        assert!(!session.set_ordinary_pacing_ceiling(1, cap));
+        session.start_egress_observation(now);
+        let first = session.egress_route_epoch().unwrap();
+        for invalid in [0.0, 1.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!session.set_ordinary_pacing_ceiling(first, Some(invalid.into())));
+        }
+        assert!(session.set_ordinary_pacing_ceiling(first, cap));
+        assert_eq!(session.ordinary_pacing_ceiling, cap);
+        assert_eq!(session.bwe.as_ref().unwrap().last_estimate(), Some(Bitrate::mbps(2)));
+
+        session.start_egress_observation(now + Duration::from_millis(250));
+        let current = session.egress_route_epoch().unwrap();
+        assert_ne!(current, first);
+        assert_eq!(session.ordinary_pacing_ceiling, None);
+        assert!(session.set_ordinary_pacing_ceiling(current, cap));
+        assert!(!session.set_ordinary_pacing_ceiling(first, None));
+        assert_eq!(session.ordinary_pacing_ceiling, cap);
+        session.clear_egress_observation();
+        assert_eq!(session.ordinary_pacing_ceiling, None);
+        assert!(!session.set_ordinary_pacing_ceiling(current, cap));
     }
 
     #[test]
