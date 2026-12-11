@@ -2145,7 +2145,12 @@ impl Session {
     pub(crate) fn request_selected_bounded_video_verification(
         &mut self, mid: Mid, pt: Pt, gross_minimum: Bitrate, ceiling: Bitrate, not_before: Instant, until: Instant, now: Instant,
     ) -> bool {
-        self.start_bounded_verification(mid, pt, gross_minimum, ceiling, not_before, until, now, true)
+        // Only recent competing sends matter at admission. Once armed,
+        // freeze this lower bound: repeated checks must never age an in-trial
+        // companion transmission out of the pending proof.
+        let recent = now.checked_sub(crate::bwe_::BOUNDED_PROBE_FEEDBACK_AGE).unwrap_or(not_before);
+        let admitted_since = not_before.max(recent);
+        self.start_bounded_verification(mid, pt, gross_minimum, ceiling, admitted_since, until, now, true)
     }
 
     fn start_bounded_verification(&mut self, mid: Mid, pt: Pt, gross_minimum: Bitrate, ceiling: Bitrate, not_before: Instant, until: Instant, now: Instant, owner_selected: bool) -> bool {
@@ -4560,6 +4565,7 @@ mod tests {
         DualClean,
         DualQueued,
         DualQueuedAfter,
+        DualPastTail,
         DualSent,
         WrongPtAtAdmission,
         WrongPtAtTerminal,
@@ -4577,7 +4583,7 @@ mod tests {
     #[test]
     fn selected_verification_handles_two_negotiated_senders_and_cancels_competing_video() {
         use RecoveryConfirmationCase::*;
-        for case in [DualClean, DualQueued, DualQueuedAfter, DualSent] {
+        for case in [DualClean, DualQueued, DualQueuedAfter, DualSent, DualPastTail] {
             recovery_confirmation_case(case, true);
         }
     }
@@ -4671,7 +4677,7 @@ mod tests {
             })
             .unwrap()
             .pt();
-        let dual = matches!(case, DualClean | DualQueued | DualQueuedAfter | DualSent);
+        let dual = matches!(case, DualClean | DualQueued | DualQueuedAfter | DualSent | DualPastTail);
         let companion: Mid = "aux".into();
         let aux_ssrc: Ssrc = 7777.into();
         if dual {
@@ -4728,7 +4734,7 @@ mod tests {
         };
 
         // Deterministic test train: 240 bytes every 2ms, equivalent to 960 kb/s.
-        let armed_at = start + Duration::from_millis(40);
+        let mut armed_at = start + Duration::from_millis(40);
         if case != WrongPtAtAdmission {
             new_primary(&mut session, &mut receiver, pt, start);
         }
@@ -4770,11 +4776,27 @@ mod tests {
                     Session::record_primary_egress(&mut session.recent_primary_mids, companion, start);
                     Session::record_primary_egress(&mut session.recent_primary_mids, video, armed_at);
                 }
-                let accepted = session.request_selected_bounded_video_verification(video, pt, Bitrate::kbps(700), ceiling, start, until, armed_at);
+                let scope = if case == DualPastTail {
+                    let ttl = crate::bwe_::BOUNDED_PROBE_FEEDBACK_AGE;
+                    let scope = start - ttl - Duration::from_millis(100);
+                    let tail = armed_at - ttl + Duration::from_millis(5);
+                    Session::record_primary_egress(&mut session.recent_primary_mids, companion, tail);
+                    Session::record_primary_egress(&mut session.recent_primary_mids, video, start);
+                    // Feedback has already arrived at this clock. The tail is still recent.
+                    assert!(!session.request_selected_bounded_video_verification(
+                        video, pt, Bitrate::kbps(700), ceiling, scope, until, armed_at));
+                    armed_at += Duration::from_millis(10);
+                    assert!(session.video_recovery_retry_at.is_none());
+                    scope
+                } else { start };
+                let accepted = session.request_selected_bounded_video_verification(video, pt, Bitrate::kbps(700), ceiling, scope, until, armed_at);
                 if case == DualQueued || case == DualSent {
                     assert!(!accepted && session.video_recovery_retry_at.is_none()); return;
                 }
                 assert!(accepted);
+                if case == DualPastTail {
+                    assert_eq!(session.video_recovery_probe.unwrap().not_before, armed_at - crate::bwe_::BOUNDED_PROBE_FEEDBACK_AGE);
+                }
             } else { assert!(session.request_bounded_video_verification(video, pt, Bitrate::kbps(700), ceiling, start, until, armed_at)); }
         } else {
             assert!(session.request_video_recovery_probe(video, pt, ceiling, start, armed_at));
@@ -5045,7 +5067,7 @@ mod tests {
         }
         assert!(pending(&session).is_none(), "{case:?}");
         match case {
-            Clean | NearDeadline | NewerUnrelatedPt | DualClean => {
+            Clean | NearDeadline | NewerUnrelatedPt | DualClean | DualPastTail => {
                 let proof = camera_poll(&session, confirmed_at)
                     .expect("fresh selected primary confirms headroom");
                 assert_eq!(proof.budget.measured_at, measured_at);
