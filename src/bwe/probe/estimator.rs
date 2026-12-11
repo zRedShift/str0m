@@ -38,6 +38,14 @@ const MAX_ACTIVE_PROBES: usize = 20;
 /// Probes older than this are considered stale and will be removed when hitting the cap.
 const STALE_PROBE_THRESHOLD: Duration = Duration::from_secs(5);
 
+#[derive(Debug)]
+pub(crate) struct ProbeEstimate {
+    pub(crate) config: ProbeClusterConfig,
+    pub(crate) bitrate: Bitrate,
+    // Earliest send time of a completed train when every sent packet was received.
+    pub(crate) complete_from: Option<Instant>,
+}
+
 /// Analyzes probe cluster results from TWCC feedback.
 ///
 /// This component takes packets tagged with a `TwccClusterId` and calculates the
@@ -84,7 +92,7 @@ struct ProbeEstimatorState {
     total_bytes: DataSize,
     /// Number of packets included in this probe (received packets only).
     packet_count: usize,
-    recovery_packets_sent: Option<usize>,
+    packets_sent: Option<usize>,
 }
 
 impl ProbeEstimator {
@@ -142,7 +150,7 @@ impl ProbeEstimator {
     pub fn update<'t>(
         &mut self,
         records: impl Iterator<Item = &'t TwccSendRecord>,
-    ) -> impl Iterator<Item = (ProbeClusterConfig, Bitrate)> + '_ {
+    ) -> impl Iterator<Item = ProbeEstimate> + '_ {
         // Keep track of which clusters were updated in this call.
         self.did_update.clear();
 
@@ -258,7 +266,7 @@ impl ProbeEstimatorState {
             size_first_receive: DataSize::ZERO,
             total_bytes: DataSize::ZERO,
             packet_count: 0,
-            recovery_packets_sent: None,
+            packets_sent: None,
         }
     }
 
@@ -304,8 +312,9 @@ impl ProbeEstimatorState {
         true
     }
 
-    fn calculate_bitrate(&self) -> Option<(ProbeClusterConfig, Bitrate)> {
-        if self.config.is_recovery_probe() && self.recovery_packets_sent != Some(self.packet_count) {
+    fn calculate_bitrate(&self) -> Option<ProbeEstimate> {
+        let complete = self.packets_sent == Some(self.packet_count);
+        if self.config.is_recovery_probe() && !complete {
             return None;
         }
         let result = self.do_calculate_bitrate();
@@ -323,7 +332,11 @@ impl ProbeEstimatorState {
         trace!(%result, "Probe result");
         log_probe_bitrate_estimate!(bitrate.as_f64());
 
-        Some((self.config, bitrate))
+        Some(ProbeEstimate {
+            config: self.config,
+            bitrate,
+            complete_from: self.first_send_time.filter(|_| complete),
+        })
     }
 
     /// Calculate the estimated bitrate for this probe cluster.
@@ -426,9 +439,7 @@ impl ProbeEstimatorState {
 
     fn end_probe(&mut self, now: Instant, sent_packets: usize) {
         self.finalize_at = now + Duration::from_secs(1);
-        if self.config.is_recovery_probe() {
-            self.recovery_packets_sent = Some(sent_packets);
-        }
+        self.packets_sent = Some(sent_packets);
     }
 }
 
@@ -574,7 +585,7 @@ mod test {
         let results: Vec<_> = estimator.update(recv_vec.iter()).collect();
         let estimate_only_received = results
             .last()
-            .map(|(_, bitrate)| *bitrate)
+            .map(|result| result.bitrate)
             .expect("expected a probe estimate");
 
         // Second run: received + lost
@@ -585,7 +596,7 @@ mod test {
         let results: Vec<_> = estimator2.update(all_vec.iter()).collect();
         let estimate_with_lost = results
             .last()
-            .map(|(_, bitrate)| *bitrate)
+            .map(|result| result.bitrate)
             .expect("expected a probe estimate");
 
         assert_eq!(

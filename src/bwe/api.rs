@@ -92,6 +92,15 @@ impl<'a> Bwe<'a> {
         m.no_events();
     }
 
+    /// Publish fresh evidence from a fully acknowledged bounded probe that
+    /// confirms its target without growing the estimate. This changes only the
+    /// route-scoped egress observation, leaving the pacer and estimator alone.
+    pub fn enable_bounded_probe_revalidation(&mut self) {
+        let mut m = self.0.mutate();
+        m.session.enable_bounded_probe_revalidation();
+        m.no_events();
+    }
+
     /// Apply an upper limit to ordinary pacing on the current bounded BWE route.
     ///
     /// This can only reduce the ordinary pacing and padding rates. The bandwidth

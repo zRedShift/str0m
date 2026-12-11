@@ -137,7 +137,24 @@ impl Bwe {
     }
 
     pub fn evidence_bitrate(&self, evidence: EgressEstimateEvidence) -> Option<Bitrate> {
-        self.recovery_bitrate(evidence).or_else(|| self.last_estimate())
+        self.recovery_bitrate(evidence)
+            .or_else(|| self.revalidated_probe_bitrate(evidence))
+            .or_else(|| self.last_estimate())
+    }
+
+    pub(crate) fn revalidated_probe_bitrate(
+        &self,
+        evidence: EgressEstimateEvidence,
+    ) -> Option<Bitrate> {
+        if evidence == EgressEstimateEvidence::ProbeHeadroom {
+            self.bwe.revalidated_probe_bitrate
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn enable_bounded_probe_revalidation(&mut self) {
+        self.bwe.revalidate_bounded_probes = self.is_bounded();
     }
 
     pub(crate) fn ordinary_feedback_cluster(&self) -> Option<TwccClusterId> {
@@ -260,6 +277,9 @@ struct SendSideBandwidthEstimator {
     last_congested_feedback: Option<Instant>,
     last_accepted_probe: Option<TwccClusterId>,
     ordinary_feedback_cluster: Option<TwccClusterId>,
+    revalidate_bounded_probes: bool,
+    last_reported_ordinary_probe: Option<TwccClusterId>,
+    revalidated_probe_bitrate: Option<Bitrate>,
     recovery_budget: Option<Bitrate>,
     last_measured_at: Option<Instant>,
     alr_detector: AlrDetector,
@@ -289,6 +309,9 @@ impl SendSideBandwidthEstimator {
             last_congested_feedback: None,
             last_accepted_probe: None,
             ordinary_feedback_cluster: None,
+            revalidate_bounded_probes: false,
+            last_reported_ordinary_probe: None,
+            revalidated_probe_bitrate: None,
             recovery_budget: None,
             last_measured_at: None,
             alr_detector,
@@ -325,6 +348,7 @@ impl SendSideBandwidthEstimator {
         now: Instant,
     ) -> Option<EgressEstimateEvidence> {
         self.ordinary_feedback_cluster = None;
+        self.revalidated_probe_bitrate = None;
         self.recovery_budget = None;
         let send_records: Vec<_> = records.collect();
         if send_records.is_empty() {
@@ -369,7 +393,10 @@ impl SendSideBandwidthEstimator {
         let loss_before_feedback = self.loss_controller.loss_based_result();
         let mut latest_probe_cluster = None;
         let mut latest_probe_result = None;
-        for (config, mut bitrate) in self.probe_estimator.update(send_records.iter().copied()) {
+        let mut revalidated_probe = None;
+        for result in self.probe_estimator.update(send_records.iter().copied()) {
+            let config = result.config;
+            let mut bitrate = result.bitrate;
             if bounded || config.is_recovery_probe() {
                 tracing::debug!(target: "webrtc_io::probe_witness", cluster = *config.cluster(),
                     raw = bitrate.as_u64(), target_bps = config.target_bitrate().as_u64(),
@@ -397,6 +424,18 @@ impl SendSideBandwidthEstimator {
                     continue;
                 }
                 if !improves_estimate {
+                    if self.revalidate_bounded_probes && confirms_target
+                        && !self.loss_controller.holds_recovery()
+                        && self.last_reported_ordinary_probe.is_none_or(|last| *last < *config.cluster())
+                        && result.complete_from.is_some_and(|first| {
+                            now.checked_duration_since(first)
+                                .is_some_and(|age| age <= BOUNDED_PROBE_FEEDBACK_AGE)
+                        })
+                        && let Some(previous) = estimate_before_probe
+                        && bitrate >= previous * 0.97
+                    {
+                        revalidated_probe = Some((config.cluster(), bitrate.min(previous)));
+                    }
                     continue;
                 }
                 self.last_accepted_probe = Some(config.cluster());
@@ -503,10 +542,35 @@ impl SendSideBandwidthEstimator {
         } else if (new_probe_headroom || self.recovery_budget.is_some()) && !new_overuse {
             if self.recovery_budget.is_none() {
                 self.ordinary_feedback_cluster = latest_probe_cluster;
+                if let Some(cluster) = latest_probe_cluster {
+                    self.remember_reported_ordinary_probe(cluster);
+                }
             }
+            Some(EgressEstimateEvidence::ProbeHeadroom)
+        } else if let Some((cluster, measured)) = revalidated_probe
+            && !new_overuse
+            && !self.is_overusing()
+            && !self.loss_controller.holds_recovery()
+            && estimate_before_probe.is_some_and(|previous| estimate >= previous)
+        {
+            // Only refresh the measurement for the relay's peer. Do not
+            // change the estimate or schedule a faster follow-up.
+            let revalidated = measured.min(estimate);
+            tracing::debug!(target: "webrtc_io::probe_witness", cluster = *cluster,
+                bps = revalidated.as_u64(), current_bps = estimate.as_u64(),
+                "revalidated bounded probe headroom");
+            self.revalidated_probe_bitrate = Some(revalidated);
+            self.ordinary_feedback_cluster = Some(cluster);
+            self.remember_reported_ordinary_probe(cluster);
             Some(EgressEstimateEvidence::ProbeHeadroom)
         } else {
             accepted_measurement.then_some(EgressEstimateEvidence::ObservedThroughput)
+        }
+    }
+
+    fn remember_reported_ordinary_probe(&mut self, cluster: TwccClusterId) {
+        if self.last_reported_ordinary_probe.is_none_or(|last| *last < *cluster) {
+            self.last_reported_ordinary_probe = Some(cluster);
         }
     }
 
@@ -679,8 +743,10 @@ impl SendSideBandwidthEstimator {
 
     pub fn reset(&mut self, init_bitrate: Bitrate) {
         let bounded = self.probe_control.bounded;
+        let revalidate_bounded_probes = self.revalidate_bounded_probes;
         let next_cluster_id = self.probe_control.next_cluster_id;
         *self = Self::new(init_bitrate);
+        self.revalidate_bounded_probes = revalidate_bounded_probes;
         self.probe_control.next_cluster_id = next_cluster_id;
         if bounded {
             self.enable_bounded_probing();

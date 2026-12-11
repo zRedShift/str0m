@@ -1281,7 +1281,13 @@ impl Session {
                         let estimate = evidence.and_then(|evidence| {
                             let rate = bwe.evidence_bitrate(evidence)?;
                             let raw_bps = u32::try_from(rate.as_u64()).ok()?;
-                            Some((raw_bps, evidence, bwe.recovery_bitrate(evidence), bwe.ordinary_feedback_cluster()))
+                            Some((
+                                raw_bps,
+                                evidence,
+                                bwe.recovery_bitrate(evidence),
+                                bwe.ordinary_feedback_cluster(),
+                                bwe.revalidated_probe_bitrate(evidence).is_some(),
+                            ))
                         });
                         Some((primary, estimate))
                     })
@@ -1308,7 +1314,7 @@ impl Session {
                 invalidate_recovery |= (fresh_loss || (fresh_ack && overusing))
                     && self.video_recovery_probe.is_some();
                 if let Some((primary, estimate)) = candidate {
-                    if estimate.is_some_and(|(_, evidence, _, _)| evidence.is_congestion()) {
+                    if estimate.is_some_and(|(_, evidence, _, _, _)| evidence.is_congestion()) {
                         invalidate_recovery |= self.video_recovery_probe.is_some();
                     }
                     confirms_recovery |= nominated && current_primary_scope && confirms_report;
@@ -1320,7 +1326,7 @@ impl Session {
                             cluster,
                         )
                     };
-                    let decision = estimate.and_then(|(raw_bps, evidence, recovery, cluster)| {
+                    let decision = estimate.and_then(|(raw_bps, evidence, recovery, cluster, revalidated)| {
                         let loss = Self::recent_route_egress_loss(
                             &self.twcc_tx_register,
                             egress_first.filter(|_| nominated),
@@ -1344,7 +1350,7 @@ impl Session {
                             return None;
                         }
                         if evidence == crate::EgressEstimateEvidence::ProbeHeadroom
-                            && !cluster.is_some_and(proof_is_current)
+                            && (!cluster.is_some_and(proof_is_current) || (revalidated && loss != 0.0))
                         {
                             return None;
                         }
@@ -1970,6 +1976,12 @@ impl Session {
         snapshot.egress_loss_fraction = self.twcc_tx_register.loss(Duration::from_secs(1), now);
         snapshot.rtt = self.twcc_tx_register.rtt();
         snapshot.ingress_loss_fraction = self.twcc_rx_register.loss();
+    }
+
+    pub(crate) fn enable_bounded_probe_revalidation(&mut self) {
+        if let Some(bwe) = &mut self.bwe {
+            bwe.enable_bounded_probe_revalidation();
+        }
     }
 
     pub fn set_bwe_bitrate(&mut self, minimum: Bitrate, desired: Bitrate) {
@@ -3968,9 +3980,18 @@ mod tests {
 
     #[test]
     fn active_ordinary_probe_headroom_requires_current_nomination_and_independent_payload() {
+        check_ordinary_probe_headroom(false);
+    }
+
+    #[test]
+    fn stable_ordinary_probe_headroom_requires_a_complete_current_nomination() {
+        check_ordinary_probe_headroom(true);
+    }
+
+    fn check_ordinary_probe_headroom(revalidation: bool) {
         use crate::bwe_::{ProbeClusterConfig, ProbeKind};
         let start = Instant::now();
-        let seed = Bitrate::mbps(1);
+        let seed = Bitrate::kbps(if revalidation { 2170 } else { 1000 });
         for (retired_cluster, nominated_partial, independent_ack, loss_first) in [
             (false, true, true, None),
             (true, true, true, None),
@@ -3983,6 +4004,9 @@ mod tests {
                 .enable_bwe(Some(seed))
                 .set_bounded_bwe_probing(true);
             let mut session = keyed_session_with_config(&config);
+            if revalidation {
+                session.enable_bounded_probe_revalidation();
+            }
             let mid = Mid::from("v0");
             let media = Media::from_direct_api(
                 mid,
@@ -4034,8 +4058,9 @@ mod tests {
 
             let cluster = TwccClusterId::from(10);
             let probe_at = start + Duration::from_millis(40);
-            let probe = ProbeClusterConfig::new(cluster, Bitrate::mbps(2), ProbeKind::Initial)
-                .with_min_packet_count(7);
+            let target = Bitrate::kbps(if revalidation { 2400 } else { 2000 });
+            let probe = ProbeClusterConfig::new(cluster, target, ProbeKind::Initial)
+                .with_min_packet_count(if revalidation { 5 } else { 7 });
             assert!(session.bwe.as_mut().unwrap().start_probe(probe, probe_at));
             let epoch = session.egress_route_epoch();
             Session::stamp_egress_probe(&mut session.egress_probe_epochs, epoch, cluster);
@@ -4067,6 +4092,11 @@ mod tests {
                 receiver.update_seq(seq.into(), sent + Duration::from_millis(20));
             }
             let partial = receiver.build_report(80).unwrap();
+            let sent = probe_at + Duration::from_millis(46);
+            let last = new_primary(&mut session, pt, Some(cluster), sent);
+            if revalidation {
+                session.bwe.as_mut().unwrap().end_probe(sent, cluster, 5);
+            }
             let partial_at = start + Duration::from_millis(130);
             test_rtcp(&mut session, partial_at, &[&partial], nominated_partial);
             if !nominated_partial {
@@ -4088,8 +4118,6 @@ mod tests {
                     .ordinary_feedback_cluster()
                     .is_none()
             );
-            let sent = probe_at + Duration::from_millis(46);
-            let last = new_primary(&mut session, pt, Some(cluster), sent);
             receiver.update_seq(last.into(), sent + Duration::from_millis(20));
             let feedback = start + Duration::from_millis(180);
             let terminal = receiver.build_report(80).unwrap();
@@ -4113,11 +4141,18 @@ mod tests {
                 test_rtcp(&mut session, feedback, &[&terminal], true);
             }
             let bwe = session.bwe.as_ref().unwrap();
-            if loss_first != Some(true) {
-                assert!(bwe.last_estimate().unwrap() > seed);
-            }
             if loss_first.is_none() {
                 assert_eq!(bwe.ordinary_feedback_cluster(), Some(cluster));
+                if revalidation {
+                    assert_eq!(bwe.last_estimate(), Some(seed));
+                    assert_eq!(
+                        bwe.revalidated_probe_bitrate(crate::EgressEstimateEvidence::ProbeHeadroom),
+                        Some(Bitrate::kbps(2160))
+                    );
+                }
+            }
+            if !revalidation && loss_first != Some(true) {
+                assert!(bwe.last_estimate().unwrap() > seed);
             }
             let proof = session.current_video_egress_evidence(feedback, start, mid, Some(pt));
             let headroom =
@@ -4127,6 +4162,13 @@ mod tests {
                 !retired_cluster && nominated_partial && independent_ack && loss_first.is_none(),
                 "retired={retired_cluster}, nominated={nominated_partial}, independent={independent_ack}, loss_first={loss_first:?}"
             );
+            if revalidation && headroom {
+                let measured_at = proof.unwrap().budget.measured_at;
+                let replayed_at = feedback + Duration::from_millis(40);
+                test_rtcp(&mut session, replayed_at, &[&terminal], true);
+                let current = session.current_video_egress_evidence(replayed_at, start, mid, Some(pt));
+                assert_eq!(current.unwrap().budget.measured_at, measured_at);
+            }
             assert!(
                 session
                     .current_video_egress_evidence(feedback, start, mid, Some(old))
