@@ -83,6 +83,7 @@ pub struct PaddingRequest {
     pub midrid: MidRid,
     /// The amount of padding in bytes to generate.
     pub padding: usize,
+    pub blank_only: bool,
 }
 
 impl QueueSnapshot {

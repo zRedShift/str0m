@@ -36,16 +36,6 @@ use super::send_stats::StreamTxStats;
 /// requests smaller than this we use blank packets instead.
 const MIN_SPURIOUS_PADDING_SIZE: usize = 50;
 
-pub(crate) enum ProbePacket {
-    BlankPadding,
-    Replay {
-        seq: SeqNo,
-        pt: Pt,
-        transport: crate::rtp_::TwccSeq,
-        retained: bool,
-    },
-}
-
 // Separate the first two audio SRs by a little more than a receiver's
 // nominal 1s synchronization polling interval.
 const STARTUP_AUDIO_SR_INTERVAL: Duration = Duration::from_millis(1200);
@@ -162,6 +152,7 @@ pub struct StreamTx {
 
     /// Requested padding, that has not been turned into packets yet.
     padding: usize,
+    padding_blank_only: bool,
 
     /// Dummy packet for resends. Used between poll_packet and poll_packet_padding
     blank_packet: RtpPacket,
@@ -417,6 +408,7 @@ impl StreamTx {
             defer_repairs: false,
             resend_retry_at: None,
             padding: 0,
+            padding_blank_only: false,
             blank_packet: RtpPacket::blank(),
             rtx_cache: RtxCache::new(2000, DEFAULT_RTX_CACHE_DURATION),
             rtx_ratio_cap: DEFAULT_RTX_RATIO_CAP,
@@ -664,7 +656,7 @@ impl StreamTx {
         twcc: Option<&mut u64>,
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
-        probe_packet: Option<ProbePacket>,
+        verification_original: Option<(SeqNo, Pt, crate::rtp_::TwccSeq, bool)>,
     ) -> Option<PacketReceipt> {
         let mid = self.midrid.mid();
         let rid = self.midrid.rid();
@@ -676,7 +668,7 @@ impl StreamTx {
         let remote_acked_ssrc = self.remote_acked_ssrc;
         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
 
-        let (next, is_padding) = if let Some(ProbePacket::Replay { seq: original, pt, transport, retained }) = probe_packet {
+        let (next, is_padding) = if let Some((original, pt, transport, retained)) = verification_original {
             if twcc.is_none() || !self.can_send_verification_original(original, pt, retained) { return None; }
             let max = self.mtu_warn.saturating_sub(MAX_RTP_OVERHEAD + 2);
             let pkt = self.rtx_cache.verification_packet(original, transport, retained.then_some(now))?;
@@ -687,7 +679,7 @@ impl StreamTx {
         } else if let Some(next) = self.poll_packet_regular(now) {
             (next, false)
         } else {
-            let next = self.poll_packet_padding(matches!(probe_packet, Some(ProbePacket::BlankPadding)))?;
+            let next = self.poll_packet_padding(now)?;
             (next, true)
         };
 
@@ -1069,7 +1061,7 @@ impl StreamTx {
         })
     }
 
-    fn poll_packet_padding(&mut self, blank_only: bool) -> Option<NextPacket> {
+    fn poll_packet_padding(&mut self, _now: Instant) -> Option<NextPacket> {
         if !self.padding_enabled() {
             self.padding = 0;
             return None;
@@ -1081,7 +1073,7 @@ impl StreamTx {
 
         #[allow(clippy::unnecessary_operation)]
         'outer: {
-            if !blank_only && !self.ssrc.is_probe() && self.padding > MIN_SPURIOUS_PADDING_SIZE {
+            if !self.padding_blank_only && !self.ssrc.is_probe() && self.padding > MIN_SPURIOUS_PADDING_SIZE {
                 // Find a historic packet that is smaller than this max size. The max size
                 // is a headroom since we can accept slightly larger padding than asked for.
                 let max_size = (self.padding * 2).min(self.mtu_warn - MAX_RTP_OVERHEAD);
@@ -1509,10 +1501,11 @@ impl StreamTx {
         self.pt_for_padding
     }
 
-    pub(crate) fn generate_padding(&mut self, padding: usize) {
+    pub(crate) fn generate_padding(&mut self, padding: usize, blank_only: bool) {
         if !self.padding_enabled() {
             return;
         }
+        self.padding_blank_only = blank_only || (self.padding > 0 && self.padding_blank_only);
         self.padding += padding;
     }
 
@@ -1699,7 +1692,7 @@ mod test {
             }
             let mut stream = StreamTx::new_probe(1200);
             stream.set_probe_media("aud".into(), 111.into());
-            stream.generate_padding(240);
+            stream.generate_padding(240, false);
             let mut twcc = 42;
             let mut buf = vec![];
             let receipt = stream
@@ -1753,7 +1746,7 @@ mod test {
         let mut twcc = 131_071;
         let mut buf = vec![];
         let exts = ExtensionMap::standard();
-        sender.generate_padding(241);
+        sender.generate_padding(241, false);
         let first = sender
             .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
             .unwrap();
@@ -1793,7 +1786,7 @@ mod test {
         let codecs = CodecConfig::new_with_defaults();
         streams.set_probe_media(Some(("aud".into(), 111.into())));
         let stream = streams.stream_tx_by_midrid(queue).unwrap();
-        stream.generate_padding(480);
+        stream.generate_padding(480, false);
         let first = stream
             .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
             .unwrap();
@@ -1812,7 +1805,7 @@ mod test {
                 .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
                 .is_none()
         );
-        stream.generate_padding(240);
+        stream.generate_padding(240, false);
         let second = stream
             .poll_packet(now, &exts, Some(&mut twcc), codecs.params(), &mut buf)
             .unwrap();
@@ -1875,7 +1868,7 @@ mod test {
         let mut transport = 400u64;
         let mut buf = Vec::new();
         let receipt = stream.poll_selected_packet(now, &ExtensionMap::empty(), Some(&mut transport),
-            codecs.params(), &mut buf, Some(ProbePacket::Replay { seq: osn, pt, transport: accepted, retained: false })).unwrap();
+            codecs.params(), &mut buf, Some((osn, pt, accepted, false))).unwrap();
         assert!(receipt.is_padding && !receipt.header.has_padding);
         assert_eq!(receipt.header.ssrc, 43.into());
         assert_eq!(receipt.header.payload_type, payload.resend().unwrap());
@@ -1889,7 +1882,7 @@ mod test {
         assert!(stream.rtx_cache.get_cached_packet_by_seq_no(osn).is_none());
         assert!(stream.verification_body(osn, pt, accepted, None).is_none());
         let replay = stream.poll_selected_packet(later, &ExtensionMap::empty(), Some(&mut transport),
-            codecs.params(), &mut buf, Some(ProbePacket::Replay { seq: osn, pt, transport: accepted, retained: true })).unwrap();
+            codecs.params(), &mut buf, Some((osn, pt, accepted, true))).unwrap();
         assert_eq!(replay.header.timestamp, receipt.header.timestamp);
         assert_ne!(replay.header.sequence_number, receipt.header.sequence_number);
         assert_eq!(replay.header.ssrc, receipt.header.ssrc);
@@ -1904,7 +1897,7 @@ mod test {
         stream.highest_primary_seq = Some(osn);
         stream.rtx_cache.cache_sent_packet(make(31), later);
         assert!(stream.poll_selected_packet(later, &ExtensionMap::empty(), Some(&mut transport),
-            codecs.params(), &mut buf, Some(ProbePacket::Replay { seq: osn, pt, transport: accepted, retained: true })).is_none(),
+            codecs.params(), &mut buf, Some((osn, pt, accepted, true))).is_none(),
             "same extended RTP ID replacement invalidates the ACK");
     }
 
@@ -1924,22 +1917,26 @@ mod test {
         let exts = ExtensionMap::standard();
         let mut buf = Vec::new();
 
-        stream.generate_padding(240);
+        stream.generate_padding(240, false);
         let control = stream.poll_packet(at, &exts, None, codecs.params(), &mut buf).unwrap();
         assert!(control.is_padding);
         assert_eq!(buf.len() - control.header.header_len, 302);
         assert_eq!(buf[0] & 0x20, 0);
 
-        stream.generate_padding(240);
-        let treated = stream.poll_selected_packet(
-            at, &exts, None, codecs.params(), &mut buf, Some(ProbePacket::BlankPadding),
-        ).unwrap();
+        stream.generate_padding(240, true);
+        // A later pacer state does not change this request's serialization.
+        let treated = stream.poll_packet(at, &exts, None, codecs.params(), &mut buf).unwrap();
         assert!(treated.is_padding);
         assert_eq!(treated.header.ssrc, 43.into());
         assert_eq!(buf.len() - treated.header.header_len, 240);
         assert_eq!(buf[0] & 0x20, 0x20);
         assert_eq!(buf.last(), Some(&240));
         assert_eq!(stream.padding, 0);
+
+        stream.generate_padding(240, false);
+        let ordinary = stream.poll_packet(at, &exts, None, codecs.params(), &mut buf).unwrap();
+        assert_eq!(buf.len() - ordinary.header.header_len, 302);
+        assert_eq!(buf[0] & 0x20, 0);
     }
 
     #[test]
@@ -1966,7 +1963,7 @@ mod test {
         packet.payload = vec![1; 100].into();
         stream.rtx_cache.cache_sent_packet(packet, start);
         stream.pt_for_padding = Some(payload.pt());
-        stream.generate_padding(150);
+        stream.generate_padding(150, false);
         let at = start + Duration::from_millis(10);
         let receipt = stream
             .poll_packet(
@@ -2566,7 +2563,7 @@ mod test {
         // Even if a timeout initialized kind, probe padding isn't regular RTP.
         stream.kind = Some(MediaKind::Audio);
         stream.cname = Some("startup-sr-test".into());
-        stream.generate_padding(240);
+        stream.generate_padding(240, false);
         let mut buf = vec![];
         let mut twcc = 0;
         let packet = stream

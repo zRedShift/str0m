@@ -42,7 +42,7 @@ use crate::rtp_::{SrtpContext, Ssrc};
 use crate::rtp_::{TwccClusterId, TwccRecvRegister, TwccSendRegister, TwccSeq};
 use crate::sdp::{MediaType, Sdp};
 use crate::stats::StatsSnapshot;
-use crate::streams::{ProbePacket, RtpPacket, StreamTimeoutConfig, Streams};
+use crate::streams::{RtpPacket, StreamTimeoutConfig, Streams};
 use crate::util::{Soonest, SystemTimeExt, already_happened, not_happening};
 use crate::{Reason, net};
 use crate::{RtcConfig, RtcError, RtpEgressFeedback, RtpEgressTag};
@@ -566,7 +566,7 @@ impl Session {
             .stream_tx_by_midrid(padding_request.midrid)
             .expect("pacer to use an existing stream");
 
-        stream.generate_padding(padding_request.padding);
+        stream.generate_padding(padding_request.padding, padding_request.blank_only);
     }
 
     // Use a negotiated PT and MID so browser transports can route the packet to
@@ -1754,10 +1754,8 @@ impl Session {
         }
         let twcc = twcc_enabled.then_some(&mut self.twcc);
 
-        let probe_packet = original.map(|(o, retained)| ProbePacket::Replay {
-            seq: o.seq, pt: o.primary.pt, transport: o.primary.seq, retained,
-        }).or_else(|| self.pacer.uses_full_probe_padding().then_some(ProbePacket::BlankPadding));
-        let receipt = stream.poll_selected_packet(now, exts, twcc, params, buf, probe_packet);
+        let receipt = stream.poll_selected_packet(now, exts, twcc, params, buf,
+            original.map(|(o, retained)| (o.seq, o.primary.pt, o.primary.seq, retained)));
         let Some(receipt) = receipt else {
             if selected_recovery {
                 self.cancel_video_recovery_probe();

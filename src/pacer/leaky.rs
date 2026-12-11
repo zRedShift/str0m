@@ -284,10 +284,6 @@ impl LeakyBucketPacer {
         self.probe_queue.front().map(|p| p.config().cluster())
     }
 
-    pub(crate) fn uses_full_probe_padding(&self) -> bool {
-        self.probe_queue.front().is_some_and(|probe| probe.config().uses_full_padding_tail())
-    }
-
     /// Check if the active probe is complete and should be finished.
     pub(crate) fn check_probe_complete(&mut self, now: Instant) -> Option<(TwccClusterId, usize)> {
         // Check if we have a completed probe from a previous call
@@ -542,6 +538,7 @@ impl LeakyBucketPacer {
                     return padding.map(|size| PaddingRequest {
                         midrid: fallback,
                         padding: size.as_bytes_usize(),
+                        blank_only: false,
                     });
                 }
             }
@@ -617,6 +614,7 @@ impl LeakyBucketPacer {
             return Some(PaddingRequest {
                 midrid: queue.midrid,
                 padding: padding_size.as_bytes_usize(),
+                blank_only: probe.config().uses_full_padding_tail(),
             });
         }
 
@@ -635,6 +633,7 @@ impl LeakyBucketPacer {
         Some(PaddingRequest {
             midrid: queue.midrid,
             padding,
+            blank_only: false,
         })
     }
 
