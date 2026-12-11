@@ -336,8 +336,8 @@ impl ProbeControl {
             (due, 1.5)
         } else {
             let Some(alr_start) = self.alr_start else {
-                #[cfg(feature = "_internal_test_exports")]
-                tracing::trace!(target: "str0m::bwe::probe_gate", gate = "no_alr", ?estimate, ?desired, "bounded probe deferred");
+                tracing::debug!(target: "webrtc_io::probe_witness", gate = "no_alr",
+                    estimate_bps = estimate.as_u64(), desired_bps = desired.as_u64(), "bounded probe deferred");
                 return None;
             };
             let mut due = alr_start + MIN_TIME_BETWEEN_ALR_PROBES;
@@ -356,14 +356,14 @@ impl ProbeControl {
         };
         let target = (estimate * scale).min(desired);
         if target <= estimate * 1.10 {
-            #[cfg(feature = "_internal_test_exports")]
-            tracing::trace!(target: "str0m::bwe::probe_gate", gate = "no_room", ?estimate, ?desired, "bounded probe deferred");
+            tracing::debug!(target: "webrtc_io::probe_witness", gate = "no_room",
+                estimate_bps = estimate.as_u64(), desired_bps = desired.as_u64(), "bounded probe deferred");
             self.bounded_confirmed_at = None;
             return None;
         }
         if now < due {
-            #[cfg(feature = "_internal_test_exports")]
-            tracing::trace!(target: "str0m::bwe::probe_gate", gate = "cooldown", wait_ms = ?(due - now).as_millis(), "bounded probe deferred");
+            tracing::debug!(target: "webrtc_io::probe_witness", gate = "cooldown",
+                target_bps = target.as_u64(), wait_ms = (due - now).as_millis() as u64, "bounded probe deferred");
             self.next_timeout = due;
             return None;
         }

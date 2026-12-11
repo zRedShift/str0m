@@ -567,6 +567,12 @@ impl SendSideBandwidthEstimator {
 
         self.probe_control.enable(do_probe);
         if self.probe_control.bounded && !self.feedback_allows_bounded_probe(now) {
+            if now >= self.probe_control.poll_timeout() {
+                tracing::debug!(target: "webrtc_io::probe_witness", gate = "feedback",
+                    ack_age_ms = self.last_acked_feedback.map(|at| now.saturating_duration_since(at).as_millis() as u64),
+                    congestion_age_ms = self.last_congested_feedback.map(|at| now.saturating_duration_since(at).as_millis() as u64),
+                    overusing = self.is_overusing(), "bounded probe deferred");
+            }
             #[cfg(feature = "_internal_test_exports")]
             tracing::trace!(
                 target: "str0m::bwe::probe_gate",

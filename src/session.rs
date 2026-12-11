@@ -517,6 +517,8 @@ impl Session {
 
         // Check if active probe just completed
         if let Some((cluster_id, sent_packets)) = self.pacer.check_probe_complete(now) {
+            tracing::debug!(target: "webrtc_io::probe_witness", cluster = *cluster_id, sent_packets,
+                "probe pacing ended");
             bwe.end_probe(now, cluster_id, sent_packets);
             self.streams.set_probe_media(None);
         }
