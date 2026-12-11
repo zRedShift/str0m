@@ -602,6 +602,35 @@ impl StreamTx {
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
     ) -> Option<PacketReceipt> {
+        self.poll_selected_packet(now, exts, twcc, params, buf, None)
+    }
+
+    pub(crate) fn bind_verification_original(&mut self, seq: SeqNo, pt: Pt, transport: crate::rtp_::TwccSeq) -> bool {
+        if !self.has_verification_original(seq, pt) { return false; }
+        self.rtx_cache.bind_verification(seq, transport);
+        true
+    }
+
+    pub(crate) fn verification_matches(&mut self, seq: SeqNo, pt: Pt, transport: crate::rtp_::TwccSeq) -> bool {
+        self.rtx_cache.verification_matches(seq, transport) && self.has_verification_original(seq, pt)
+    }
+
+    pub(crate) fn has_verification_original(&mut self, seq: SeqNo, pt: Pt) -> bool {
+        let max = self.mtu_warn.saturating_sub(MAX_RTP_OVERHEAD + 2);
+        self.rtx.is_some() && self.pt_for_padding == Some(pt)
+            && self.rtx_cache.get_cached_packet_by_seq_no(seq).is_some_and(|pkt|
+                pkt.nackable && !pkt.header.marker && pkt.header.payload_type == pt && (1000..=max).contains(&pkt.payload.len()))
+    }
+
+    pub(crate) fn poll_selected_packet(
+        &mut self,
+        now: Instant,
+        exts: &ExtensionMap,
+        twcc: Option<&mut u64>,
+        params: &[PayloadParams],
+        buf: &mut Vec<u8>,
+        verification_original: Option<(SeqNo, Pt, crate::rtp_::TwccSeq)>,
+    ) -> Option<PacketReceipt> {
         let mid = self.midrid.mid();
         let rid = self.midrid.rid();
         let is_probe = self.ssrc.is_probe();
@@ -612,7 +641,11 @@ impl StreamTx {
         let remote_acked_ssrc = self.remote_acked_ssrc;
         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
 
-        let (next, is_padding) = if let Some(next) = self.poll_packet_resend(now) {
+        let (next, is_padding) = if let Some((original, pt, transport)) = verification_original {
+            if twcc.is_none() || !self.rtx_cache.verification_matches(original, transport) || !self.has_verification_original(original, pt) { return None; }
+            let pkt = self.rtx_cache.get_cached_packet_by_seq_no(original)?;
+            (NextPacket { kind: NextPacketKind::Resend(original), seq_no: self.seq_no_rtx.inc(), pkt }, true)
+        } else if let Some(next) = self.poll_packet_resend(now) {
             (next, false)
         } else if let Some(next) = self.poll_packet_regular(now) {
             (next, false)
@@ -1768,6 +1801,47 @@ mod test {
                 .is_none()
         );
         assert_eq!(stream.stats.bytes_transmitted.as_ref().unwrap().sum(), 0);
+    }
+
+    #[test]
+    fn verification_serializes_the_exact_bound_rtx_entry_without_dequeuing_a_nack() {
+        let now = Instant::now();
+        let mut stream = StreamTx::new(42.into(), Some(43.into()), MidRid("v".into(), None), false, 1280);
+        stream.defer_repairs = true;
+        let codecs = CodecConfig::new_with_defaults();
+        let payload = codecs.params().iter().find(|p| p.resend().is_some()).unwrap();
+        let pt = payload.pt();
+        let osn: SeqNo = 44.into();
+        let accepted = 55u64.into();
+        let make = |byte| {
+            let mut p = RtpPacket::blank();
+            p.header.payload_type = pt;
+            p.header.timestamp = 9000;
+            p.header.marker = false;
+            p.seq_no = osn;
+            p.nackable = true;
+            p.payload = vec![byte; 1080].into();
+            p
+        };
+        stream.rtx_cache.cache_sent_packet(make(29), now);
+        stream.pt_for_padding = Some(pt);
+        assert!(stream.bind_verification_original(osn, pt, accepted));
+        stream.handle_nack(std::iter::once(crate::rtp_::NackEntry { pid: 44, blp: 0 }), now, None);
+        let mut transport = 400u64;
+        let mut buf = Vec::new();
+        let receipt = stream.poll_selected_packet(now, &ExtensionMap::empty(), Some(&mut transport),
+            codecs.params(), &mut buf, Some((osn, pt, accepted))).unwrap();
+        assert!(receipt.is_padding && !receipt.header.has_padding);
+        assert_eq!(receipt.header.ssrc, 43.into());
+        assert_eq!(receipt.header.payload_type, payload.resend().unwrap());
+        let body = &buf[receipt.header.header_len..];
+        assert_eq!(&body[..2], &(44u16.to_be_bytes()));
+        assert_eq!(&body[2..], &vec![29; 1080]);
+        assert!(stream.poll_packet_resend(now).is_some(), "pending repair remains independent");
+        stream.rtx_cache.cache_sent_packet(make(31), now);
+        assert!(!stream.verification_matches(osn, pt, accepted), "same extended RTP ID replacement invalidates the ACK");
+        assert!(stream.poll_selected_packet(now, &ExtensionMap::empty(), Some(&mut transport),
+            codecs.params(), &mut buf, Some((osn, pt, accepted))).is_none());
     }
 
     #[test]

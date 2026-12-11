@@ -109,6 +109,8 @@ pub(crate) struct Session {
     route_first_twcc: Option<TwccSeq>,
     recovery_reset_first_twcc: Option<TwccSeq>,
     video_recovery_probe: Option<VideoRecoveryProbe>,
+    verification_sample: Option<VerificationOriginal>,
+    verification_acked: Option<VerificationOriginal>,
     video_recovery_retry_at: Option<Instant>,
     bounded_repair: bool,
     repair_route: Option<(TwccSeq, Instant)>,
@@ -187,8 +189,17 @@ struct LastRrtr {
 }
 
 #[derive(Clone, Copy)]
+struct VerificationOriginal {
+    primary: PrimaryAck,
+    ssrc: Ssrc,
+    seq: SeqNo,
+    epoch: u64,
+}
+
+#[derive(Clone, Copy)]
 struct VideoRecoveryProbe {
     verification_until: Option<Instant>,
+    original: Option<VerificationOriginal>,
     target: Bitrate,
     media: (Mid, Pt),
     witness: PrimaryAck,
@@ -294,6 +305,8 @@ impl Session {
             route_first_twcc: None,
             recovery_reset_first_twcc: None,
             video_recovery_probe: None,
+            verification_sample: None,
+            verification_acked: None,
             video_recovery_retry_at: None,
             bounded_repair: config
                 .bwe_config
@@ -533,6 +546,12 @@ impl Session {
             return;
         };
 
+        if padding_request.midrid == MidRid(MID_PROBE, None)
+            && self.active_video_recovery_probe().is_some_and(|p| p.original.is_some()) {
+            // The virtual probe queue owns this send slot. Serialize the
+            // nominated acknowledged original directly on the real RTX stream.
+            return;
+        }
         let stream = self
             .streams
             .stream_tx_by_midrid(padding_request.midrid)
@@ -1139,6 +1158,7 @@ impl Session {
                 let mut nominated = egress_first.is_some();
                 let mut current_primary_scope = true;
                 let mut confirms_report = false;
+                let mut acknowledged_sample = false;
                 let mut report_rtt = None;
                 let repair_first = self.repair_route.map(|(seq, _)| seq);
                 let mut fresh_loss = false;
@@ -1200,6 +1220,9 @@ impl Session {
                                             primary = Some(witness);
                                             if record.cluster().is_none() {
                                                 independent_primary = Some(witness);
+                                                acknowledged_sample |= self.verification_sample.is_some_and(|orig|
+                                                    orig.primary.seq == witness.seq && orig.primary.mid == mid
+                                                        && orig.primary.pt == pt && orig.primary.sent_at == witness.sent_at);
                                                 confirms_report |= pending_recovery.is_some_and(|(media, measured_at)| {
                                                     media == (mid, pt)
                                                         && witness.sent_at > measured_at
@@ -1244,6 +1267,9 @@ impl Session {
                 };
                 if let Some(rtt) = report_rtt {
                     self.repair_rtt = Some((now, rtt));
+                }
+                if nominated && current_primary_scope && acknowledged_sample {
+                    self.verification_acked = self.verification_sample.take();
                 }
                 if !nominated || !current_primary_scope {
                     // A generic ACK retains its first remote receive time. A
@@ -1662,7 +1688,10 @@ impl Session {
         let (midrid, cluster_id) = self.pacer.poll_queue()?;
         let selected_recovery = midrid == MidRid(MID_PROBE, None)
             && self.video_recovery_probe.is_some_and(|probe| Some(probe.cluster) == cluster_id);
-        let Some(stream) = self.streams.stream_tx_by_midrid(midrid) else {
+        let original = self.video_recovery_probe.filter(|_| selected_recovery).and_then(|p| p.original);
+        let stream = if let Some(o) = original { self.streams.stream_tx(&o.ssrc) }
+            else { self.streams.stream_tx_by_midrid(midrid) };
+        let Some(stream) = stream else {
             if selected_recovery {
                 self.cancel_video_recovery_probe();
             }
@@ -1690,7 +1719,9 @@ impl Session {
         }
         let twcc = twcc_enabled.then_some(&mut self.twcc);
 
-        let Some(receipt) = stream.poll_packet(now, exts, twcc, params, buf) else {
+        let receipt = stream.poll_selected_packet(now, exts, twcc, params, buf,
+            original.map(|o| (o.seq, o.primary.pt, o.primary.seq)));
+        let Some(receipt) = receipt else {
             if selected_recovery {
                 self.cancel_video_recovery_probe();
             }
@@ -1752,6 +1783,17 @@ impl Session {
                 self.egress_budget
                     .record_primary_send(mid, pt, params.spec(), twcc_seq.into());
                 packet_id = packet_id.with_primary_video(mid, pt);
+                if payload_size >= 1000 && cluster_id.is_none() && stream.rtx().is_some()
+                    && self.bwe.as_ref().is_some_and(|b| b.is_bounded())
+                    && self.verification_sample.is_none_or(|p|
+                        now.saturating_duration_since(p.primary.sent_at) > crate::bwe_::BOUNDED_PROBE_FEEDBACK_AGE)
+                    && let Some(epoch) = self.egress_budget.route_epoch()
+                    && stream.bind_verification_original(seq_no, pt, twcc_seq.into())
+                {
+                    self.verification_sample = Some(VerificationOriginal {
+                        primary: PrimaryAck { mid, pt, seq: twcc_seq.into(), sent_at: now },
+                        ssrc: stream.ssrc(), seq: seq_no, epoch });
+                }
             }
             self.egress_budget
                 .record(now, kind, twcc_enabled, payload_size);
@@ -1904,6 +1946,8 @@ impl Session {
     }
 
     pub fn reset_bwe(&mut self, init_bitrate: Bitrate) {
+        self.verification_sample = None;
+        self.verification_acked = None;
         self.cancel_video_recovery_probe();
         if let Some(bwe) = self.bwe.as_mut() {
             bwe.reset(init_bitrate);
@@ -2043,6 +2087,8 @@ impl Session {
     }
 
     pub fn mark_new_egress_route(&mut self, now: Instant) {
+        self.verification_sample = None;
+        self.verification_acked = None;
         self.video_recovery_retry_at = None;
         self.start_egress_observation(now);
         self.mark_repair_route(now, true);
@@ -2081,12 +2127,23 @@ impl Session {
 
     fn start_selected_recovery(&mut self, mid: Mid, pt: Pt, target: Bitrate, not_before: Instant, now: Instant, verification_until: Option<Instant>) -> bool {
         let Some(witness) = self.recent_legacy_primary_ack((mid, pt), not_before, now) else { return false; };
+        let original = if verification_until.is_some() {
+            let Some(o) = self.verification_acked.filter(|o| o.primary.mid == mid && o.primary.pt == pt
+                && o.primary.sent_at >= not_before && now.saturating_duration_since(o.primary.sent_at) < crate::bwe_::BOUNDED_PROBE_FEEDBACK_AGE
+                && Some(o.epoch) == self.egress_route_epoch()
+                && self.active_egress_first_twcc.is_some_and(|first|
+                    o.primary.seq >= first.max(self.recovery_reset_first_twcc.unwrap_or(first)))
+                && self.egress_budget.acknowledges_current_primary(o.primary)) else { return false; };
+            if !self.streams.stream_tx(&o.ssrc).is_some_and(|s| s.verification_matches(o.seq, pt, o.primary.seq)) { return false; }
+            Some(o)
+        } else { None };
         let Some(config) = self.bwe.as_mut().and_then(|bwe| match verification_until {
             None => bwe.start_recovery_probe(mid, target, now),
             Some(_) => bwe.start_recovery_train(mid, target, now, true),
         }) else { return false; };
         self.video_recovery_probe = Some(VideoRecoveryProbe {
             verification_until,
+            original,
             target,
             media: (mid, pt),
             witness,
@@ -2096,7 +2153,9 @@ impl Session {
             pending: None,
         });
         if verification_until.is_some() {
-            tracing::debug!(?mid, ?pt, cluster=?config.cluster(), target_bps=target.as_u64(), "Armed saved video verification cluster");
+            tracing::debug!(?mid, ?pt, cluster=?config.cluster(), target_bps=target.as_u64(),
+                original_rtp=original.map(|o| *o.seq), original_twcc=original.map(|o| *o.primary.seq),
+                original_ssrc=original.map(|o| *o.ssrc), "Armed saved video verification cluster");
         }
         let epoch = self.egress_route_epoch();
         Self::stamp_egress_probe(&mut self.egress_probe_epochs, epoch, config.cluster());
@@ -4548,6 +4607,19 @@ mod tests {
         let new_primary = |session: &mut Session, receiver: &mut TwccRecvRegister, pt, sent| {
             let seq = session.twcc;
             session.twcc += 1;
+            if bounded && pt != other_pt && session.verification_acked.is_none() {
+                let selected = &session.medias[0];
+                let stream = session.streams.stream_tx(&video_ssrc).unwrap();
+                stream.write_rtp(RtpWrite::new(pt, 80u64.into(), 9_000, sent, vec![1; 1_020]).nackable(true));
+                stream.handle_timeout(sent, || (selected, &session.codec_config));
+                let mut expected_twcc = seq;
+                let receipt = stream.poll_packet(sent, &exts, Some(&mut expected_twcc), session.codec_config.params(), &mut Vec::new()).unwrap();
+                assert!(stream.bind_verification_original(receipt.seq_no, pt, seq.into()));
+                session.verification_sample = Some(VerificationOriginal {
+                    epoch: session.egress_route_epoch().unwrap(), ssrc: video_ssrc, seq: receipt.seq_no,
+                    primary: PrimaryAck { seq: seq.into(), mid: video, pt, sent_at: sent },
+                });
+            }
             if pt != other_pt || case == WrongPtAtAdmission {
                 let codec = main_payload_params(&session.codec_config, pt)
                     .unwrap()

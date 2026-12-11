@@ -3,7 +3,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::io::DATAGRAM_MAX_PACKET_SIZE;
-use crate::rtp_::SeqNo;
+use crate::rtp_::{SeqNo, TwccSeq};
 
 use super::RtpPacket;
 use super::rtx_cache_buf::EvictingBuffer;
@@ -16,6 +16,7 @@ pub(crate) struct RtxCache {
     // Data, new additions here probably need to be cleared in [`clear`].
     packet_by_seq_no: EvictingBuffer<CachedPacket>,
     next_repair_ticket: NonZeroU64,
+    verification_entries: [Option<(SeqNo, TwccSeq)>; 2],
 
     // Technically we want [Option<SeqNo>; X] to indicate the absence of
     // a SeqNo. However We can half the storage space by using the sentinel
@@ -35,6 +36,7 @@ impl RtxCache {
         Self {
             packet_by_seq_no: EvictingBuffer::new(10, max_packet_age, max_packet_count),
             next_repair_ticket: NonZeroU64::MIN,
+            verification_entries: [None; 2],
             seq_no_by_quantized_size: [SeqNo::MAX; RTX_CACHE_QUANTIZE_SLOTS],
         }
     }
@@ -42,6 +44,9 @@ impl RtxCache {
     pub fn cache_sent_packet(&mut self, packet: RtpPacket, now: Instant) {
         assert!(packet.nackable);
         let seq_no = packet.seq_no;
+        for slot in &mut self.verification_entries {
+            if slot.is_some_and(|(old, _)| old == seq_no) { *slot = None; }
+        }
         let quantized_size = packet.payload.len() / RTX_CACHE_SIZE_QUANTIZER;
         // Direct RTP can send the same packet again. The outstanding
         // repair follows a replacement of a resident entry, including when
@@ -62,6 +67,14 @@ impl RtxCache {
 
     pub fn last_cached_seq_no(&self) -> Option<SeqNo> {
         Some(self.packet_by_seq_no.last_position()?.into())
+    }
+
+    pub(super) fn bind_verification(&mut self, seq: SeqNo, twcc: TwccSeq) {
+        self.verification_entries = [Some((seq, twcc)), self.verification_entries[0]];
+    }
+
+    pub(super) fn verification_matches(&self, seq: SeqNo, twcc: TwccSeq) -> bool {
+        self.verification_entries.contains(&Some((seq, twcc)))
     }
 
     pub fn get_cached_packet_by_seq_no(&mut self, seq_no: SeqNo) -> Option<&mut RtpPacket> {
@@ -139,6 +152,7 @@ impl RtxCache {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.verification_entries = [None; 2];
         self.packet_by_seq_no.clear();
         self.seq_no_by_quantized_size = [SeqNo::MAX; RTX_CACHE_QUANTIZE_SLOTS];
     }

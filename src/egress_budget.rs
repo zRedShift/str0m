@@ -117,6 +117,7 @@ pub(crate) struct EgressBudget {
     latest_primary: Option<PrimaryAck>,
     latest: Option<Observation>,
     latest_decisive: Option<Observation>,
+    verified: Option<Observation>,
 }
 
 impl EgressBudget {
@@ -131,6 +132,7 @@ impl EgressBudget {
             latest_primary: None,
             latest: None,
             latest_decisive: None,
+            verified: None,
         }
     }
 
@@ -239,16 +241,15 @@ impl EgressBudget {
         self.latest_primary = None;
         self.latest = None;
         self.latest_decisive = None;
+        self.verified = None;
     }
 
     pub(crate) fn clear_verification(&mut self, id: crate::rtp_::TwccClusterId) {
-        for slot in [&mut self.latest, &mut self.latest_decisive] {
-            if slot.is_some_and(|o| o.verification_cluster == Some(id)) { *slot = None; }
-        }
+        if self.verified.is_some_and(|o| o.verification_cluster == Some(id)) { self.verified = None; }
     }
 
     pub(crate) fn clear_headroom(&mut self) {
-        for observation in [&mut self.latest, &mut self.latest_decisive] {
+        for observation in [&mut self.latest, &mut self.latest_decisive, &mut self.verified] {
             if observation
                 .is_some_and(|value| value.evidence == EgressEstimateEvidence::ProbeHeadroom)
             {
@@ -316,7 +317,7 @@ impl EgressBudget {
         // A cut can invalidate permission to raise without proving a new
         // source-scoped ceiling, for example when no new primary was ACKed.
         if evidence.is_congestion() {
-            for slot in [&mut self.latest, &mut self.latest_decisive] {
+            for slot in [&mut self.latest, &mut self.latest_decisive, &mut self.verified] {
                 if slot.is_some_and(|previous| {
                     previous.evidence == EgressEstimateEvidence::ProbeHeadroom
                         && now >= previous.measured_at
@@ -370,14 +371,19 @@ impl EgressBudget {
         }
         // The confirmation is an eligibility check, not the observation that
         // measured this rate or the window that incurred the deducted costs.
-        self.observe_decisive(Observation {
+        let observation = Observation {
             verification_cluster,
             primary,
             measured_at,
             raw_bps,
             loss: 0.0,
             evidence: EgressEstimateEvidence::ProbeHeadroom,
-        });
+        };
+        if verification_cluster.is_some() {
+            if self.latest_decisive.is_none_or(|d| d.measured_at < measured_at || !d.evidence.is_congestion()) {
+                self.verified = Some(observation);
+            }
+        } else { self.observe_decisive(observation); }
     }
 
     fn observe_decisive(&mut self, observation: Observation) {
@@ -386,6 +392,9 @@ impl EgressBudget {
             evidence,
             ..
         } = observation;
+        if evidence.is_congestion() && self.verified.is_some_and(|v| v.measured_at <= measured_at) {
+            self.verified = None;
+        }
         if evidence != EgressEstimateEvidence::ObservedThroughput
             && self.latest_decisive.is_none_or(|previous| {
                 measured_at > previous.measured_at
@@ -430,8 +439,12 @@ impl EgressBudget {
         not_before: Instant,
         accepts_primary: impl Fn(Mid, Pt, CodecSpec) -> bool,
     ) -> Option<QualifiedVideoEgressBudget> {
-        [self.latest_decisive, self.latest]
-            .into_iter()
+        let verified_first = self.verified.is_some_and(|v| self.latest_decisive.is_none_or(|d|
+            v.measured_at > d.measured_at && (d.evidence.is_congestion() || v.raw_bps >= d.raw_bps)));
+        let precedence = if verified_first {
+            [self.verified, self.latest_decisive, self.latest]
+        } else { [self.latest_decisive, self.verified, self.latest] };
+        precedence.into_iter()
             .flatten()
             .filter(|observation| {
                 let primary = observation.primary;
