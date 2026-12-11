@@ -188,6 +188,8 @@ struct LastRrtr {
 
 #[derive(Clone, Copy)]
 struct VideoRecoveryProbe {
+    verification_until: Option<Instant>,
+    target: Bitrate,
     media: (Mid, Pt),
     witness: PrimaryAck,
     cluster: TwccClusterId,
@@ -560,14 +562,13 @@ impl Session {
     }
 
     fn video_recovery_deadline(&self) -> Option<Instant> {
-        self.video_recovery_probe
-            .filter(|probe| {
-                probe.pending.is_some() || self.pacer.active_cluster() == Some(probe.cluster)
-            })
-            .map(|probe| {
-                self.pacer.recovery_send_deadline()
-                    .map_or(probe.deadline, |end| end.min(probe.deadline))
-            })
+        let probe = self.video_recovery_probe?;
+        let local = (probe.pending.is_some() || self.pacer.active_cluster() == Some(probe.cluster))
+            .then(|| self.pacer.recovery_send_deadline().map_or(probe.deadline, |end| end.min(probe.deadline)));
+        match (probe.verification_until, local) {
+            (Some(until), Some(local)) => Some(until.min(local)),
+            (until, local) => until.or(local),
+        }
     }
 
     fn expire_video_recovery_probe(&mut self, now: Instant) {
@@ -1888,7 +1889,12 @@ impl Session {
     }
 
     pub fn set_bwe_bitrate(&mut self, minimum: Bitrate, desired: Bitrate) {
-        if !desired.is_zero() {
+        if let Some(probe) = self.video_recovery_probe.filter(|p| p.verification_until.is_some()) {
+            // This path carries its own scoped authorization. A key or cost
+            // update may reassert the budget while feedback is in flight.
+            // Revocation of a grant is explicit at its caller; zero mutes it.
+            if desired < probe.target { self.cancel_video_recovery_probe(); }
+        } else if !desired.is_zero() {
             self.cancel_video_recovery_probe();
         }
         if let Some(bwe) = self.bwe.as_mut() {
@@ -2062,17 +2068,26 @@ impl Session {
         if !self.can_request_video_recovery_probe(mid, pt, ceiling, not_before, now) {
             return false;
         }
-        let Some(witness) = self.recent_legacy_primary_ack((mid, pt), not_before, now) else {
-            return false;
-        };
-        let Some(config) = self
-            .bwe
-            .as_mut()
-            .and_then(|bwe| bwe.start_recovery_probe(mid, ceiling, now))
-        else {
-            return false;
-        };
+        self.start_selected_recovery(mid, pt, ceiling, not_before, now, None)
+    }
+
+    pub(crate) fn request_bounded_video_verification(
+        &mut self, mid: Mid, pt: Pt, gross_minimum: Bitrate, ceiling: Bitrate, not_before: Instant, until: Instant, now: Instant,
+    ) -> bool {
+        if now >= until || !self.can_measure_selected_video(mid, pt, not_before, now) { return false; }
+        let Some(target) = self.bwe.as_ref().and_then(|bwe| bwe.bounded_verification_target(gross_minimum, ceiling, now)) else { return false };
+        self.start_selected_recovery(mid, pt, target, not_before, now, Some(until))
+    }
+
+    fn start_selected_recovery(&mut self, mid: Mid, pt: Pt, target: Bitrate, not_before: Instant, now: Instant, verification_until: Option<Instant>) -> bool {
+        let Some(witness) = self.recent_legacy_primary_ack((mid, pt), not_before, now) else { return false; };
+        let Some(config) = self.bwe.as_mut().and_then(|bwe| match verification_until {
+            None => bwe.start_recovery_probe(mid, target, now),
+            Some(_) => bwe.start_recovery_train(mid, target, now, true),
+        }) else { return false; };
         self.video_recovery_probe = Some(VideoRecoveryProbe {
+            verification_until,
+            target,
             media: (mid, pt),
             witness,
             cluster: config.cluster(),
@@ -2080,6 +2095,9 @@ impl Session {
             not_before,
             pending: None,
         });
+        if verification_until.is_some() {
+            tracing::debug!(?mid, ?pt, cluster=?config.cluster(), target_bps=target.as_u64(), "Armed saved video verification cluster");
+        }
         let epoch = self.egress_route_epoch();
         Self::stamp_egress_probe(&mut self.egress_probe_epochs, epoch, config.cluster());
         self.video_recovery_retry_at = Some(now + Duration::from_secs(5));
@@ -2095,12 +2113,16 @@ impl Session {
         not_before: Instant,
         now: Instant,
     ) -> bool {
+        self.can_measure_selected_video(mid, pt, not_before, now)
+            && self.bwe.as_ref().and_then(|bwe| bwe.recovery_probe_target(ceiling, now)).is_some()
+    }
+
+    fn can_measure_selected_video(&self, mid: Mid, pt: Pt, not_before: Instant, now: Instant) -> bool {
         self.srtp_tx.is_some()
             && self.pacer.active_cluster().is_none()
             && self.video_recovery_retry_at.is_none_or(|retry_at| now >= retry_at)
             && self.video_recovery_probe.is_none_or(|probe| probe.pending.is_none())
             && self.supports_video_recovery(mid, pt)
-            && self.bwe.as_ref().and_then(|bwe| bwe.recovery_probe_target(ceiling, now)).is_some()
             && self
                 .recent_legacy_primary_ack((mid, pt), not_before, now)
                 .is_some()
@@ -2158,12 +2180,23 @@ impl Session {
                 now,
             ) == Some(0.0)
             && let Some(bwe) = &mut self.bwe
-            && let Some(rate) = bwe.apply_recovery_rate(Bitrate::bps(u64::from(pending.raw_bps)), now)
+            && let Some(rate) = if probe.verification_until.is_some() {
+                // This cluster only reports measured service. Leave all local
+                // estimator, pacer and allocation state with ordinary BWE.
+                bwe.can_apply_recovery_rate(now).then(|| bwe.last_estimate()).flatten()
+                    .map(|current| current.min(Bitrate::bps(u64::from(pending.raw_bps))))
+            } else {
+                bwe.apply_recovery_rate(Bitrate::bps(u64::from(pending.raw_bps)), now)
+            }
         {
+            if probe.verification_until.is_some() {
+                tracing::debug!(cluster=?probe.cluster, measured_bps=pending.raw_bps, published_bps=rate.as_u64(), "Confirmed saved video verification cluster");
+            }
             self.egress_budget.observe_confirmed_recovery(
                 pending.primary,
                 pending.measured_at,
                 rate.as_u64() as u32,
+                probe.verification_until.map(|_| probe.cluster),
             );
         } else {
             self.cancel_video_recovery_probe();
@@ -2218,14 +2251,19 @@ impl Session {
 
     pub fn cancel_video_recovery_probe(&mut self) {
         let Some(probe) = self.video_recovery_probe.take() else { return };
-        if self.pacer.active_cluster() == Some(probe.cluster) {
+        if probe.verification_until.is_some() {
+            if self.pacer.active_cluster() == Some(probe.cluster) { self.streams.set_probe_media(None); }
+            self.pacer.cancel_probe(probe.cluster);
+        } else if self.pacer.active_cluster() == Some(probe.cluster) {
             self.pacer.clear_probes();
             self.streams.set_probe_media(None);
         }
         if let Some(bwe) = self.bwe.as_mut() {
             bwe.cancel_recovery_probe(probe.cluster);
         }
-        self.egress_budget.clear_headroom();
+        if probe.verification_until.is_some() {
+            self.egress_budget.clear_verification(probe.cluster);
+        } else { self.egress_budget.clear_headroom(); }
     }
 
     pub(crate) fn mark_repair_route(&mut self, now: Instant, replace: bool) {
@@ -4406,6 +4444,14 @@ mod tests {
     }
 
     #[test]
+    fn bounded_saved_target_publishes_a_lower_independent_measurement_without_mutating_bwe() {
+        use RecoveryConfirmationCase::*;
+        for case in [Clean, Nack, Pli, CompoundAckThenNack, CompoundNackThenAck, Expired, NewRoute, OffRoutePartial] {
+            recovery_confirmation_case(case, true);
+        }
+    }
+
+    #[test]
     fn legacy_recovery_requires_a_later_selected_primary_report() {
         for case in [
             RecoveryConfirmationCase::Clean,
@@ -4421,7 +4467,7 @@ mod tests {
             RecoveryConfirmationCase::OffRoutePartial,
             RecoveryConfirmationCase::LateTerminal,
         ] {
-            recovery_confirmation_case(case);
+            recovery_confirmation_case(case, false);
         }
     }
 
@@ -4429,20 +4475,24 @@ mod tests {
     fn legacy_recovery_requires_selected_payload_type_at_admission_and_terminal() {
         use RecoveryConfirmationCase::*;
         for case in [WrongPtAtAdmission, WrongPtAtTerminal, NewerUnrelatedPt] {
-            recovery_confirmation_case(case);
+            recovery_confirmation_case(case, false);
         }
     }
 
-    fn recovery_confirmation_case(case: RecoveryConfirmationCase) {
+    fn recovery_confirmation_case(case: RecoveryConfirmationCase, bounded: bool) {
         use crate::media::MediaKind;
         use crate::rtp::RtpWrite;
         use crate::rtp_::{FirEntry, Nack as GenericNack, NackEntry};
         use RecoveryConfirmationCase::*;
 
         let start = Instant::now();
-        let seed = Bitrate::kbps(640);
+        let seed = if bounded { Bitrate::mbps(4) } else { Bitrate::kbps(640) };
         let config = RtcConfig::default().enable_bwe(Some(seed));
         let mut session = keyed_session_with_config(&config);
+        if bounded {
+            session.bwe.as_mut().unwrap().enable_bounded_probing();
+            session.set_bwe_bitrate(Bitrate::ZERO, Bitrate::mbps(2));
+        }
         let video = "vid".into();
         let audio = "aud".into();
         let video_ssrc = 4242.into();
@@ -4539,6 +4589,7 @@ mod tests {
         }
         recovery_rtcp(&mut session, armed_at, &[&report(&mut receiver)]);
         let ceiling = Bitrate::mbps(2);
+        let until = if bounded && case == Expired { armed_at + Duration::from_millis(250) } else { armed_at + Duration::from_secs(5) };
         if case == WrongPtAtAdmission {
             assert!(
                 session.can_request_video_recovery_probe(video, other_pt, ceiling, start, armed_at)
@@ -4547,7 +4598,12 @@ mod tests {
             assert!(session.video_recovery_retry_at.is_none());
             return;
         }
-        assert!(session.request_video_recovery_probe(video, pt, ceiling, start, armed_at));
+        if bounded {
+            assert!(!session.request_video_recovery_probe(video, pt, ceiling, start, armed_at));
+            assert!(session.request_bounded_video_verification(video, pt, Bitrate::kbps(700), ceiling, start, until, armed_at));
+        } else {
+            assert!(session.request_video_recovery_probe(video, pt, ceiling, start, armed_at));
+        }
         let cluster = session.video_recovery_probe.unwrap().cluster;
         const MEMBERS: u64 = 8;
         let receive_at = |index| armed_at + Duration::from_millis(20 + index * 2);
@@ -4558,7 +4614,7 @@ mod tests {
             session.twcc_tx_register.register_seq(
                 TwccPacketId::with_cluster(seq, cluster),
                 sent,
-                240,
+                if bounded { 480 } else { 240 },
             );
             if index + 1 < MEMBERS {
                 receiver.update_seq(seq.into(), receive_at(index));
@@ -4702,7 +4758,7 @@ mod tests {
                 "terminal staging must retain the earlier selected ACK"
             );
         }
-        let expiry = measured_at + EGRESS_EVIDENCE_MAX_AGE;
+        let expiry = if bounded { until.min(measured_at + EGRESS_EVIDENCE_MAX_AGE) } else { measured_at + EGRESS_EVIDENCE_MAX_AGE };
         assert_eq!(session.video_recovery_deadline(), Some(expiry));
 
         let nack = |ssrc| {
@@ -4812,7 +4868,10 @@ mod tests {
                 let proof = camera_poll(&session, confirmed_at)
                     .expect("fresh selected primary confirms headroom");
                 assert_eq!(proof.budget.measured_at, measured_at);
-                assert!(effective(&session) > before, "{case:?}");
+                if bounded {
+                    assert!(u64::from(proof.budget.raw_rtp_payload_bps) < before.as_u64());
+                    assert_eq!(effective(&session), before);
+                } else { assert!(effective(&session)>before, "{case:?}"); }
                 assert!(
                     camera_poll(&session, expiry).is_none(),
                     "confirmation must not renew proof age"

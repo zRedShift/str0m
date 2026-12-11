@@ -60,6 +60,10 @@ impl PacerImpl {
         }
     }
 
+    pub(crate) fn cancel_probe(&mut self, cluster: TwccClusterId) {
+        if let PacerImpl::LeakyBucket(p) = self { p.cancel_probe(cluster); }
+    }
+
     pub fn clear_probes(&mut self) {
         if let PacerImpl::LeakyBucket(pacer) = self {
             pacer.clear_probes();

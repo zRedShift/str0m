@@ -255,6 +255,16 @@ impl LeakyBucketPacer {
         self.request_immediate_timeout();
     }
 
+    pub(crate) fn cancel_probe(&mut self, cluster: TwccClusterId) {
+        if self.active_cluster() == Some(cluster) {
+            if self.next_poll_queue == Some(MidRid(MID_PROBE, None)) { self.next_poll_queue = None; }
+            self.recovery_send_deadline = None;
+        }
+        self.probe_queue.retain(|probe| probe.config().cluster() != cluster);
+        if self.completed_probe.is_some_and(|(id, _)| id == cluster) { self.completed_probe = None; }
+        self.request_immediate_timeout();
+    }
+
     pub(crate) fn clear_probes(&mut self) {
         if self.next_poll_queue == Some(MidRid(MID_PROBE, None)) {
             self.next_poll_queue = None;

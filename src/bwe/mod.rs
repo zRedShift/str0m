@@ -96,8 +96,16 @@ impl Bwe {
         now: Instant,
     ) -> Option<ProbeClusterConfig> {
         let target = self.recovery_probe_target(ceiling, now)?;
+        self.start_recovery_train(mid, target, now, false)
+    }
+
+    pub(crate) fn start_recovery_train(&mut self, mid: Mid, target: Bitrate, now: Instant, verification: bool) -> Option<ProbeClusterConfig> {
         let id = self.bwe.probe_control.next_cluster_id.inc();
         let config = ProbeClusterConfig::new(id, target, probe::ProbeKind::Recovery { mid });
+        // Each verification packet is already spaced by its actual departure
+        // time and size. The ordinary padding request batch timer would add a
+        // second idle interval at the start of each batch.
+        let config = if verification { config.with_min_probe_delta(Duration::ZERO) } else { config };
         self.start_probe(config, now).then_some(config)
     }
 
@@ -111,6 +119,17 @@ impl Bwe {
         let current = self.last_estimate()?;
         let target = (current * 1.5).min(ceiling);
         (target.is_valid() && target >= Bitrate::kbps(5)).then_some(target)
+    }
+
+    /// Independently measure a funded target only when the ordinary bounded
+    /// estimator cannot confirm it by increasing its estimate.
+    pub(crate) fn bounded_verification_target(&self, minimum: Bitrate, ceiling: Bitrate, now: Instant) -> Option<Bitrate> {
+        if !self.is_bounded() || !self.can_apply_recovery_rate(now) || !minimum.is_valid() || minimum < Bitrate::kbps(5) { return None; }
+        let current = self.last_estimate()?;
+        let allowed = ceiling.min(self.desired_bitrate);
+        if allowed > current * 1.10 && allowed * 0.90 > current * 1.03 { return None; }
+        let target = current.min(allowed);
+        (target >= minimum && target.is_valid()).then_some(target)
     }
 
     pub fn cancel_recovery_probe(&mut self, cluster: TwccClusterId) {

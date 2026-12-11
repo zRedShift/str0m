@@ -132,6 +132,20 @@ impl<'a> Bwe<'a> {
         started
     }
 
+    /// Verify a selected-video target on an already funded bounded path without
+    /// changing the ordinary estimate. Both rates count RTP payload bits/s.
+    /// The caller owns the time-limited authorization and cancels it on any
+    /// scope change. A later independent selected-primary ACK is required.
+    pub fn request_bounded_video_verification(
+        &mut self, mid: Mid, pt: Pt, gross_minimum: Bitrate, ceiling: Bitrate, not_before: Instant, until: Instant, now: Instant,
+    ) -> bool {
+        if !self.0.has_current_egress_nomination() { return false; }
+        let mut m = self.0.mutate();
+        let started = m.session.request_bounded_video_verification(mid, pt, gross_minimum, ceiling, not_before, until, now);
+        m.no_events();
+        started
+    }
+
     /// Cancel the outstanding recovery measurement and remove its raise
     /// authority when the application ends or changes the video scope.
     pub fn cancel_video_recovery_probe(&mut self) {

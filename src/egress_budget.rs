@@ -99,6 +99,7 @@ pub(crate) struct EgressDecision {
 
 #[derive(Clone, Copy)]
 struct Observation {
+    verification_cluster: Option<crate::rtp_::TwccClusterId>,
     primary: PrimaryAck,
     measured_at: Instant,
     raw_bps: u32,
@@ -240,6 +241,12 @@ impl EgressBudget {
         self.latest_decisive = None;
     }
 
+    pub(crate) fn clear_verification(&mut self, id: crate::rtp_::TwccClusterId) {
+        for slot in [&mut self.latest, &mut self.latest_decisive] {
+            if slot.is_some_and(|o| o.verification_cluster == Some(id)) { *slot = None; }
+        }
+    }
+
     pub(crate) fn clear_headroom(&mut self) {
         for observation in [&mut self.latest, &mut self.latest_decisive] {
             if observation
@@ -332,6 +339,7 @@ impl EgressBudget {
         };
         let Some(witness) = witness else { return };
         let observation = Observation {
+            verification_cluster: None,
             primary: witness,
             measured_at: now,
             raw_bps,
@@ -355,6 +363,7 @@ impl EgressBudget {
         primary: PrimaryAck,
         measured_at: Instant,
         raw_bps: u32,
+        verification_cluster: Option<crate::rtp_::TwccClusterId>,
     ) {
         if !self.primary_is_fresh(primary, measured_at) || raw_bps == 0 {
             return;
@@ -362,6 +371,7 @@ impl EgressBudget {
         // The confirmation is an eligibility check, not the observation that
         // measured this rate or the window that incurred the deducted costs.
         self.observe_decisive(Observation {
+            verification_cluster,
             primary,
             measured_at,
             raw_bps,
