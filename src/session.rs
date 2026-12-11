@@ -133,6 +133,7 @@ pub(crate) struct Session {
     pacer: PacerImpl,
     pacer_control: PacerControl,
     ordinary_pacing_ceiling: Option<Bitrate>,
+    pub(crate) egress_loss_reported_at: Option<Instant>,
 
     // temporary buffer when getting the next (unencrypted) RTP packet from Media line.
     poll_packet_buf: Vec<u8>,
@@ -313,6 +314,7 @@ impl Session {
             pacer,
             pacer_control: PacerControl::new(config.bwe_pacing_factor),
             ordinary_pacing_ceiling: None,
+            egress_loss_reported_at: None,
             poll_packet_buf: vec![0; 2000],
             pending_packet: None,
             media_bytes_rx: 0,
@@ -1378,6 +1380,7 @@ impl Session {
         }
 
         if revoke_probe_headroom {
+            self.egress_loss_reported_at = self.egress_loss_reported_at.max(Some(now));
             self.egress_budget.clear_headroom();
         }
         for (independent_primary, primary, decision) in
@@ -1972,6 +1975,7 @@ impl Session {
         self.active_egress_first_twcc = Some(self.twcc.into());
         self.egress_first_twcc = self.active_egress_first_twcc;
         self.egress_measurement = None;
+        self.egress_loss_reported_at = None;
         self.egress_probe_epochs.clear();
         self.egress_budget.start_route(now);
         self.clear_ordinary_pacing_ceiling();
@@ -1982,6 +1986,7 @@ impl Session {
         self.active_egress_first_twcc = None;
         self.egress_first_twcc = None;
         self.egress_measurement = None;
+        self.egress_loss_reported_at = None;
         self.egress_probe_epochs.clear();
         self.egress_budget.clear_observation();
         self.clear_ordinary_pacing_ceiling();
@@ -3581,6 +3586,9 @@ mod tests {
                 (!revokes).then_some(stored),
                 "{name}",
             );
+            assert_eq!(session.egress_loss_reported_at, revokes.then_some(feedback_at), "{name}");
+            session.start_egress_observation(feedback_at + Duration::from_millis(1));
+            assert_eq!(session.egress_loss_reported_at, None, "{name}");
         }
     }
 

@@ -2459,6 +2459,15 @@ impl Rtc {
             .flatten()
     }
 
+    /// Local time of the latest fresh authenticated TWCC loss report concerning
+    /// the current sending nomination. Missing packets may be reported without
+    /// a new estimate or an acknowledged primary video packet.
+    pub fn egress_loss_reported_at(&self) -> Option<Instant> {
+        self.has_current_egress_nomination()
+            .then(|| self.session.egress_loss_reported_at)
+            .flatten()
+    }
+
     /// Observe recent TWCC estimate and retained reported loss for this transport.
     ///
     /// The estimate reflects an accepted ACK measurement or a binding congestion
