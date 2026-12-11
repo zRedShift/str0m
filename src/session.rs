@@ -45,7 +45,7 @@ use crate::stats::StatsSnapshot;
 use crate::streams::{RtpPacket, StreamTimeoutConfig, Streams};
 use crate::util::{Soonest, SystemTimeExt, already_happened, not_happening};
 use crate::{Reason, net};
-use crate::{RtcConfig, RtcError};
+use crate::{RtcConfig, RtcError, RtpEgressFeedback, RtpEgressTag};
 
 /// Minimum interval between NACK polls. Per-packet retries also wait for RTT.
 /// Keep this high enough to avoid additional problems in very bad network conditions.
@@ -652,12 +652,13 @@ impl Session {
         now: Instant,
         message: &[u8],
         on_nominated_route: bool,
+        observe: Option<&mut dyn FnMut(RtpEgressFeedback)>,
         wake: &mut Wake,
     ) {
         // According to spec, the outer enclosing SRTCP packet should always be a SR or RR,
         // even if it's irrelevant and empty.
         // In practice I'm not sure that is happening, because libWebRTC hates empty packets.
-        if self.handle_rtcp(now, message, on_nominated_route, wake).is_none() {
+        if self.handle_rtcp(now, message, on_nominated_route, observe, wake).is_none() {
             // Missing keys or failed authentication: no reports reached the session.
             wake.no_events();
             wake.no_timeout();
@@ -1073,11 +1074,12 @@ impl Session {
         now: Instant,
         buf: &[u8],
         on_nominated_route: bool,
+        mut observe: Option<&mut dyn FnMut(RtpEgressFeedback)>,
         wake: &mut Wake,
     ) -> Option<()> {
         self.invalidate_changed_video_recovery_binding();
         let srtp: &mut SrtpContext = self.srtp_rx.as_mut()?;
-        let unprotected = srtp.unprotect_rtcp(buf)?;
+        let (unprotected, fresh_evidence) = srtp.unprotect_rtcp_for_egress_evidence(buf)?;
         self.expire_video_recovery_probe(now);
 
         Rtcp::read_packet(&unprotected, &mut self.feedback_rx);
@@ -1110,6 +1112,7 @@ impl Session {
         }
 
         let repair_rtt = self.current_repair_rtt(now);
+        let observation_epoch = observe.as_ref().filter(|_| fresh_evidence).and_then(|_| self.egress_route_epoch());
         for fb in RtcpFb::from_rtcp(self.feedback_rx.drain(..)) {
             if let RtcpFb::AppSpecificFeedback(asf) = fb {
                 self.pending_app_feedback = Some(AppSpecificFeedback {
@@ -1143,10 +1146,27 @@ impl Session {
                         twcc,
                         now,
                         nominated,
-                        |record| {
+                        |record, receipt| {
+                            if receipt.is_some() && observation_epoch.is_none() {
+                                return;
+                            }
                             let fresh_current_send = egress_first.is_some_and(|seq| record.seq() >= seq)
                                 && now.checked_duration_since(record.local_send_time())
                                     .is_some_and(|age| age < EGRESS_EVIDENCE_MAX_AGE);
+                            if let Some((remote_received_at, report)) = receipt {
+                                if fresh_current_send
+                                    && let (Some(route_epoch), Some(observe)) =
+                                        (observation_epoch, observe.as_deref_mut())
+                                {
+                                    observe(RtpEgressFeedback {
+                                        route_epoch,
+                                        transport_sequence: *record.seq(),
+                                        report,
+                                        remote_received_at,
+                                    });
+                                }
+                                return;
+                            }
                             revoke_probe_headroom |= fresh_current_send
                                 && record.primary_video().is_none_or(|(mid, pt)| {
                                     self.egress_budget.acknowledges_current_primary(PrimaryAck {
@@ -1529,20 +1549,23 @@ impl Session {
         self.srtp_rx.is_some() && self.srtp_tx.is_some()
     }
 
-    pub fn poll_datagram(&mut self, now: Instant) -> Option<net::DatagramSend> {
+    pub fn poll_datagram(
+        &mut self,
+        now: Instant,
+    ) -> Option<(net::DatagramSend, Option<RtpEgressTag>)> {
         // Time must have progressed forward from start value.
         if now == already_happened() {
             return None;
         }
 
+        let feedback = self.poll_feedback().map(|data| (data, None));
         let x = if self.rtp_closing {
-            self.poll_feedback()
+            feedback
         } else {
-            None.or_else(|| self.poll_feedback())
-                .or_else(|| self.poll_packet(now))
+            feedback.or_else(|| self.poll_packet(now))
         };
 
-        if let Some(x) = &x {
+        if let Some((x, _)) = &x {
             // In RTP mode we trust the API user feeds the RTP packet sizes they
             // need for the MTU they are targeting. This warning is only for when
             // str0m does the RTP packetization.
@@ -1620,7 +1643,7 @@ impl Session {
         Some(protected.into())
     }
 
-    fn poll_packet(&mut self, now: Instant) -> Option<DatagramSend> {
+    fn poll_packet(&mut self, now: Instant) -> Option<(DatagramSend, Option<RtpEgressTag>)> {
         if self.active_video_recovery_probe().is_some() {
             self.invalidate_changed_video_recovery_binding();
             self.expire_video_recovery_probe(now);
@@ -1698,16 +1721,17 @@ impl Session {
 
         let protected = srtp_tx.protect_rtp(buf, &header, *seq_no);
 
+        let mid = media.mid();
+        let kind = if is_padding || header.ssrc.is_probe() {
+            PacketKind::Padding
+        } else if header.ssrc != stream.ssrc() {
+            PacketKind::Rtx
+        } else if media.kind().is_audio() {
+            PacketKind::Audio
+        } else {
+            PacketKind::Video(mid)
+        };
         if twcc_enabled {
-            let kind = if is_padding || header.ssrc.is_probe() {
-                PacketKind::Padding
-            } else if header.ssrc != stream.ssrc() {
-                PacketKind::Rtx
-            } else if media.kind().is_audio() {
-                PacketKind::Audio
-            } else {
-                PacketKind::Video(media.mid())
-            };
             let mut packet_id = if let Some(cluster) = cluster_id {
                 TwccPacketId::with_cluster(twcc_seq, cluster)
             } else {
@@ -1737,7 +1761,15 @@ impl Session {
             self.media_bytes_tx += payload_size as u64;
         }
 
-        Some(protected.into())
+        let tag = self.egress_route_epoch().map(|route_epoch| RtpEgressTag {
+            route_epoch,
+            mid,
+            kind,
+            transport_sequence: twcc_enabled.then_some(twcc_seq),
+            probe_cluster: cluster_id.map(|cluster| *cluster),
+            payload_bytes: payload_size,
+        });
+        Some((protected.into(), tag))
     }
 
     pub fn poll_timeout(&mut self) -> (Option<Instant>, Reason) {
@@ -2693,6 +2725,7 @@ mod tests {
                         sent + Duration::from_millis(40),
                         &packet,
                         true,
+                        None,
                         &mut readiness.wake(),
                     )
                     .unwrap();
@@ -2752,8 +2785,44 @@ mod tests {
             .unwrap()
             .protect_rtcp(&bytes[..len]);
         session
-            .handle_rtcp(at, &packet, on_nominated_route, &mut Readiness::idle().wake())
+            .handle_rtcp(at, &packet, on_nominated_route, None, &mut Readiness::idle().wake())
             .unwrap();
+    }
+
+    #[test]
+    fn rtp_egress_feedback_requires_a_fresh_authenticated_srtcp_index() {
+        let now = Instant::now();
+        let mut session = keyed_session();
+        session.start_egress_observation(now);
+        let seq = 1u64.into();
+        session.twcc_tx_register.register_seq(TwccPacketId::new(seq), now, 800);
+        let mut receiver = TwccRecvRegister::new(16);
+        receiver.update_seq(seq, now + Duration::from_millis(20));
+        let report = receiver.build_report(80).unwrap();
+        let mut bytes = [0u8; 80];
+        let length = report.write_to(&mut bytes);
+        let initial = session.srtp_tx.as_mut().unwrap().protect_rtcp(&bytes[..length]);
+        let next = session.srtp_tx.as_mut().unwrap().protect_rtcp(&bytes[..length]);
+        let arrival = now + Duration::from_millis(40);
+        // Also track authenticated inputs without an observation witness.
+        session.handle_rtcp(arrival, &initial, false, None, &mut Readiness::idle().wake()).unwrap();
+        let mut observed = Vec::new();
+        let mut read = |session: &mut Session, packet: &[u8]| {
+            session.handle_rtcp(
+                arrival,
+                packet,
+                true,
+                Some(&mut |sample| observed.push(sample)),
+                &mut Readiness::idle().wake(),
+            )
+        };
+        assert!(read(&mut session, &[0; 32]).is_none());
+        assert!(read(&mut session, &initial).is_some());
+        assert!(read(&mut session, &next).is_some());
+        assert!(read(&mut session, &next).is_some());
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].transport_sequence, 1);
+        assert_eq!(Some(observed[0].route_epoch), session.egress_route_epoch());
     }
 
     #[test]
@@ -2797,7 +2866,7 @@ mod tests {
             );
         };
 
-        let bad = session.handle_rtcp(start, &[0; 32], true, &mut Readiness::idle().wake());
+        let bad = session.handle_rtcp(start, &[0; 32], true, None, &mut Readiness::idle().wake());
         assert!(bad.is_none());
         for index in 0..=5 {
             send(
@@ -4684,6 +4753,54 @@ mod tests {
     }
 
     #[test]
+    fn rtp_egress_metadata_keeps_the_extended_sequence_across_wire_wrap() {
+        use crate::rtp::RtpWrite;
+
+        let now = Instant::now();
+        let mut session = keyed_session();
+        let mid = Mid::from("vid");
+        let ssrc = 42.into();
+        let mut extensions = ExtensionMap::empty();
+        extensions.set(3, Extension::TransportSequenceNumber);
+        let media = Media::from_direct_api(mid, 0, crate::media::MediaKind::Video, extensions);
+        let pt = Session::probe_pt(&media, &session.codec_config, None).unwrap();
+        session.add_media(media);
+        session.streams.declare_stream_tx(ssrc, None, MidRid(mid, None));
+        session.twcc = u64::from(u16::MAX);
+        session.start_egress_observation(now);
+        let epoch = session.egress_route_epoch().unwrap();
+
+        for index in 0..2u64 {
+            let sent = now + Duration::from_millis(index * 20);
+            let media = &session.medias[0];
+            let codecs = &session.codec_config;
+            let stream = session.streams.stream_tx(&ssrc).unwrap();
+            stream.write_rtp(RtpWrite::new(
+                pt,
+                (index + 1).into(),
+                (index * 1_800) as u32,
+                sent,
+                vec![1; 20],
+            ));
+            stream.handle_timeout(sent, || (media, codecs));
+            session.update_queue_state(sent, None);
+            let (packet, tag) = session.poll_packet(sent).unwrap();
+            assert!(packet.len() > 20);
+            let tag = tag.unwrap();
+            assert_eq!(tag.route_epoch, epoch);
+            assert_eq!(tag.kind, PacketKind::Video(mid));
+            assert_eq!(tag.transport_sequence, Some(u64::from(u16::MAX) + index));
+            let header = RtpHeader::parse(&packet, session.medias[0].remote_extmap()).unwrap();
+            assert_eq!(header.ext_vals.transport_cc, Some(u16::MAX.wrapping_add(index as u16)));
+            assert_eq!(tag.payload_bytes, 20);
+            assert_eq!(tag.probe_cluster, None);
+        }
+        session.close_rtp();
+        let (_, tag) = session.poll_datagram(now + Duration::from_millis(40)).unwrap();
+        assert!(tag.is_none(), "RTCP must not be credited as RTP");
+    }
+
+    #[test]
     fn readiness_closed_session_timeout_preserves_pending_bye() {
         let now = Instant::now();
         let mut session = keyed_session();
@@ -4733,7 +4850,7 @@ mod tests {
         for mut session in [Session::new(&RtcConfig::default()), keyed_session()] {
             let before = session.poll_timeout();
             let mut readiness = Readiness::idle();
-            session.handle_rtcp_receive(Instant::now(), &[0; 32], true, &mut readiness.wake());
+            session.handle_rtcp_receive(Instant::now(), &[0; 32], true, None, &mut readiness.wake());
             assert!(!readiness.wants_events());
             assert!(!readiness.wants_timeout());
             assert_eq!(session.poll_timeout(), before);
@@ -4768,7 +4885,7 @@ mod tests {
             // Equal key material lets the local transmit context act as the peer.
             let packet = session.srtp_tx.as_mut().unwrap().protect_rtcp(&buf);
             let mut readiness = Readiness::idle();
-            session.handle_rtcp_receive(now, &packet, true, &mut readiness.wake());
+            session.handle_rtcp_receive(now, &packet, true, None, &mut readiness.wake());
             assert!(readiness.wants_events());
             assert_eq!(
                 readiness.wants_timeout(),
@@ -4794,7 +4911,7 @@ mod tests {
             .unwrap()
             .protect_rtcp(&[0x80, 201, 0, 1, 0, 0, 0, 1]);
         let mut readiness = Readiness::idle();
-        session.handle_rtcp_receive(Instant::now(), &packet, true, &mut readiness.wake());
+        session.handle_rtcp_receive(Instant::now(), &packet, true, None, &mut readiness.wake());
         assert!(readiness.wants_events());
         assert!(!readiness.wants_timeout());
         assert!(matches!(session.poll_event(), Some(Event::RawPacket(_))));

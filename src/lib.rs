@@ -854,6 +854,7 @@ mod poll;
 use crate::poll::Readiness;
 
 mod egress_budget;
+pub use egress_budget::PacketKind as RtpEgressKind;
 pub use egress_budget::{EgressEstimateEvidence, QualifiedVideoEgressBudget, VideoEgressBudget};
 
 mod session;
@@ -1116,6 +1117,42 @@ pub enum Output {
 
     /// Some event such as media data arriving from the remote peer or connection events.
     Event(Event),
+}
+
+/// Identity of the RTP packet returned with a transmit on the current ICE nomination.
+///
+/// This records an output from the library. The caller must check socket
+/// acceptance before counting the packet as sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RtpEgressTag {
+    /// Egress route epoch on this RTC instance.
+    pub route_epoch: u64,
+    /// Media section associated with the packet.
+    pub mid: Mid,
+    /// Original media, repair or padding.
+    pub kind: RtpEgressKind,
+    /// Extended TWCC sequence, if the media section negotiated TWCC.
+    pub transport_sequence: Option<u64>,
+    /// Probe cluster, independent of whether the packet contains media.
+    pub probe_cluster: Option<u64>,
+    /// RTP payload bytes before SRTP protection.
+    pub payload_bytes: usize,
+}
+
+/// A raw TWCC receipt from a fresh authenticated packet on the current ICE nomination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RtpEgressFeedback {
+    /// Egress route epoch on this RTC instance.
+    pub route_epoch: u64,
+    /// Extended TWCC sequence of the outgoing RTP packet.
+    pub transport_sequence: u64,
+    /// Local serial of this TWCC report, for grouping its time deltas.
+    pub report: u64,
+    /// Receive time reconstructed from this report's receiver clock.
+    /// Compare deltas within one report. This clock is not the sender's clock.
+    pub remote_received_at: Instant,
 }
 
 pub use crate::pacer::PacerReason;
@@ -1615,10 +1652,28 @@ impl Rtc {
     ///
     /// See [`Rtc`] instance documentation for how this is expected to be used in a loop.
     pub fn poll_output(&mut self) -> Result<Output, RtcError> {
+        self.poll_output_inner(None)
+    }
+
+    /// Poll as with [`Self::poll_output`], carrying RTP identity alongside the
+    /// exact transmit when it belongs to the current nomination.
+    /// ICE, DTLS, RTCP and non-transmit outputs carry no tag.
+    pub fn poll_output_with_rtp_egress(
+        &mut self,
+    ) -> Result<(Output, Option<RtpEgressTag>), RtcError> {
+        let mut egress = None;
+        let output = self.poll_output_inner(Some(&mut egress))?;
+        Ok((output, egress))
+    }
+
+    fn poll_output_inner(
+        &mut self,
+        mut egress: Option<&mut Option<RtpEgressTag>>,
+    ) -> Result<Output, RtcError> {
         // SCTP packets fed into DTLS require another pass. Loop here so a large
         // batch does not grow the stack with one recursive call per packet.
         let o = loop {
-            if let Some(o) = self.do_poll_output()? {
+            if let Some(o) = self.do_poll_output(egress.as_deref_mut())? {
                 break o;
             }
         };
@@ -1655,7 +1710,10 @@ impl Rtc {
     }
 
     // Returns None when polling must restart after handling an SCTP packet.
-    fn do_poll_output(&mut self) -> Result<Option<Output>, RtcError> {
+    fn do_poll_output(
+        &mut self,
+        egress: Option<&mut Option<RtpEgressTag>>,
+    ) -> Result<Option<Output>, RtcError> {
         if self.state == RtcState::Closed {
             self.last_timeout_reason = Reason::NotHappening;
             return Ok(Some(Output::Timeout(not_happening())));
@@ -1948,16 +2006,19 @@ impl Rtc {
         if let Some(send) = &self.send_addr {
             // These can only be sent after we got an ICE connection.
             let datagram = None
-                .or_else(|| self.dtls.poll_packet())
+                .or_else(|| self.dtls.poll_packet().map(|data| (data, None)))
                 .or_else(|| self.session.poll_datagram(self.last_now));
 
-            if let Some(contents) = datagram {
+            if let Some((contents, tag)) = datagram {
                 let t = net::Transmit {
                     proto: send.proto,
                     source: send.source,
                     destination: send.destination,
                     contents,
                 };
+                if let Some(egress) = egress {
+                    *egress = tag.filter(|tag| Some(tag.route_epoch) == self.egress_route_epoch());
+                }
                 return Ok(Some(Output::Transmit(t)));
             }
         } else {
@@ -2101,6 +2162,26 @@ impl Rtc {
     /// }
     /// ```
     pub fn handle_input(&mut self, input: Input) -> Result<(), RtcError> {
+        self.handle_input_inner(input, None)
+    }
+
+    /// Handle input and also report raw authenticated TWCC receipts from the
+    /// current nomination. Supply the callback only for the socket that
+    /// actually carried the nominated traffic. The caller joins receipts to
+    /// its own successful sends and deduplicates them independently of BWE.
+    pub fn handle_input_with_rtp_egress_feedback(
+        &mut self,
+        input: Input,
+        mut observe: impl FnMut(RtpEgressFeedback),
+    ) -> Result<(), RtcError> {
+        self.handle_input_inner(input, Some(&mut observe))
+    }
+
+    fn handle_input_inner(
+        &mut self,
+        input: Input,
+        observe: Option<&mut dyn FnMut(RtpEgressFeedback)>,
+    ) -> Result<(), RtcError> {
         if self.state == RtcState::Closed {
             return Ok(());
         }
@@ -2109,7 +2190,7 @@ impl Rtc {
         match input {
             Input::Timeout(now) => self.do_handle_timeout(now)?,
             Input::Receive(recv_time, r) => {
-                self.do_handle_receive(recv_time, r)?;
+                self.do_handle_receive(recv_time, r, observe)?;
                 self.do_handle_timeout(recv_time)?;
             }
         }
@@ -2236,7 +2317,12 @@ impl Rtc {
         Ok(())
     }
 
-    fn do_handle_receive(&mut self, recv_time: Instant, r: net::Receive) -> Result<(), RtcError> {
+    fn do_handle_receive(
+        &mut self,
+        recv_time: Instant,
+        r: net::Receive,
+        observe: Option<&mut dyn FnMut(RtpEgressFeedback)>,
+    ) -> Result<(), RtcError> {
         trace!("IN {:?}", r);
         use DatagramRecvInner::*;
 
@@ -2292,6 +2378,7 @@ impl Rtc {
                     recv_time,
                     rtcp,
                     on_nominated_route,
+                    observe,
                     &mut readiness.wake(),
                 );
             }

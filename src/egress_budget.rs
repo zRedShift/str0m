@@ -55,11 +55,17 @@ pub struct QualifiedVideoEgressBudget {
     pub evidence: EgressEstimateEvidence,
 }
 
+/// What an outgoing RTP packet carries, determined before SRTP protection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PacketKind {
+#[non_exhaustive]
+pub enum PacketKind {
+    /// Original video on this media section.
     Video(Mid),
+    /// Original audio.
     Audio,
+    /// RTP repair on the retransmission stream.
     Rtx,
+    /// RTP padding, including padding on a probe stream.
     Padding,
 }
 
