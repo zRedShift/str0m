@@ -9,6 +9,10 @@ use super::{RtcpType, Ssrc, TransportType};
 
 use crate::rtp_::{Mid, Pt, TwccClusterId, TwccSeq};
 
+const REFERENCE_TIME_MODULUS: u32 = 1 << 24;
+const REFERENCE_TIME_MASK: u32 = REFERENCE_TIME_MODULUS - 1;
+const REFERENCE_TIME_TICK_MS: u64 = 64;
+
 /// Transport Wide Congestion Control.
 ///
 /// Sent in response to every RTP packet, but does ranges of packets to respond to.
@@ -43,8 +47,11 @@ impl Twcc {
 
     /// Iterate over the reported sequences.
     pub fn into_iter(self, time_zero: Instant, extend_from: TwccSeq) -> TwccIter {
-        let millis = self.reference_time as u64 * 64;
-        let time_base = time_zero + Duration::from_millis(millis);
+        let millis = u64::from(self.reference_time) * REFERENCE_TIME_TICK_MS;
+        self.iter_from_reference(time_zero + Duration::from_millis(millis), extend_from)
+    }
+
+    fn iter_from_reference(self, time_base: Instant, extend_from: TwccSeq) -> TwccIter {
         let base_seq = extend_u16(Some(*extend_from), self.base_seq);
         let last_seq = base_seq + self.status_count as u64;
 
@@ -331,7 +338,8 @@ impl TwccRecvRegister {
         let first_time_rel = first_time - time_start;
 
         // The value is to be interpreted in multiples of 64ms.
-        let reference_time = (first_time_rel.as_micros() as u64 / 64_000) as u32;
+        let reference_ticks = first_time_rel.as_millis() as u64 / REFERENCE_TIME_TICK_MS;
+        let reference_time = (reference_ticks as u32) & REFERENCE_TIME_MASK;
 
         let mut twcc = Twcc {
             sender_ssrc: 0.into(),
@@ -349,7 +357,8 @@ impl TwccRecvRegister {
         // reference time so that we can offset all packets from the "truncated" 64ms steps.
         // The RFC says:
         // The first recv delta in this packet is relative to the reference time.
-        let base_time = time_start + Duration::from_micros(reference_time as u64 * 64_000);
+        let base_time =
+            time_start + Duration::from_millis(reference_ticks * REFERENCE_TIME_TICK_MS);
 
         // The ChunkInterim are helpers structures that hold the deltas between
         // the registered receptions.
@@ -1019,8 +1028,8 @@ pub struct TwccSendRegister {
     /// Circular buffer of send records.
     queue: VecDeque<TwccSendRecord>,
 
-    /// 0 offset for remote time in Twcc structs.
-    time_zero: Option<Instant>,
+    /// Latest matched remote reference tick and its unwrapped local representation.
+    reference_clock: Option<(u32, Instant)>,
 
     /// Counter of invocations of apply_report. Used to identify
     /// which TwccSendRecord resulted from each invocation.
@@ -1188,7 +1197,7 @@ impl TwccSendRegister {
         TwccSendRegister {
             keep,
             queue: VecDeque::new(),
-            time_zero: None,
+            reference_clock: None,
             apply_report_counter: 0,
             last_registered: 0.into(),
         }
@@ -1230,18 +1239,35 @@ impl TwccSendRegister {
         observe_route: bool,
         mut on_nominated_feedback: impl FnMut(&TwccSendRecord, Option<(Instant, u64)>),
     ) -> Option<impl Iterator<Item = &TwccSendRecord>> {
-        if self.time_zero.is_none() {
-            self.time_zero = Some(now);
-        }
-
         self.apply_report_counter += 1;
         let apply_report_counter = self.apply_report_counter;
-
-        let time_zero = self.time_zero.unwrap();
         let head_seq = self.queue.front().map(|r| r.seq())?;
 
+        let reference_tick = twcc.reference_time & REFERENCE_TIME_MASK;
+        let reference = match self.reference_clock {
+            Some((previous_tick, previous_reference)) => {
+                let elapsed = reference_tick.wrapping_sub(previous_tick) & REFERENCE_TIME_MASK;
+                let half = REFERENCE_TIME_MODULUS / 2;
+                if elapsed == half {
+                    // The wire value is equally far forward and backward.
+                    return None;
+                }
+                if elapsed < half {
+                    let offset = Duration::from_millis(u64::from(elapsed) * REFERENCE_TIME_TICK_MS);
+                    previous_reference.checked_add(offset)?
+                } else {
+                    let ticks = u64::from(REFERENCE_TIME_MODULUS - elapsed);
+                    previous_reference
+                        .checked_sub(Duration::from_millis(ticks * REFERENCE_TIME_TICK_MS))?
+                }
+            }
+            None => now.checked_add(Duration::from_millis(
+                u64::from(reference_tick) * REFERENCE_TIME_TICK_MS,
+            ))?,
+        };
+
         let mut iter = twcc
-            .into_iter(time_zero, self.last_registered)
+            .iter_from_reference(reference, self.last_registered)
             .skip_while(|(seq, _, _)| seq < &head_seq);
         let (first_seq_no, _, first_instant) = iter.next()?;
 
@@ -1308,6 +1334,8 @@ impl TwccSendRegister {
             true
         }
 
+        let mut new_receive_time =
+            first_instant.is_some() && first_record.remote_recv_time().is_none();
         let mut problematic_seq = None;
 
         if !update(
@@ -1328,6 +1356,7 @@ impl TwccSendRegister {
                 break;
             }
 
+            new_receive_time |= instant.is_some() && record.remote_recv_time().is_none();
             if !update(
                 now,
                 record,
@@ -1349,6 +1378,15 @@ impl TwccSendRegister {
                     Send Record Seq({record_seq}) does not match Report Seq({report_seq}).\
                     \nLast 100 entires in queue: {queue_tail:?}."
             );
+        }
+
+        // An old report can fill a hole without moving the clock used for later reports.
+        if new_receive_time
+            && self
+                .reference_clock
+                .is_none_or(|(_, previous)| reference > previous)
+        {
+            self.reference_clock = Some((reference_tick, reference));
         }
 
         let range = first_seq_no..=last_seq_no;
@@ -2367,6 +2405,97 @@ mod test {
 
         // The queue starts at 25: nothing left to apply 0..8 to.
         assert!(reg.apply_report(received(0, 8), now).is_none());
+    }
+
+    #[test]
+    fn applies_reports_across_reference_wrap_and_reordering() {
+        let now = Instant::now();
+        let mut register = TwccSendRegister::new(8);
+        for seq in 0..4u64 {
+            register.register_seq(TwccPacketId::new(seq), now, 800);
+        }
+
+        let mut apply = |seq, reference_time| {
+            let mut report = received(seq, 1);
+            report.reference_time = reference_time;
+            register
+                .apply_report(report, now)
+                .unwrap()
+                .next()
+                .unwrap()
+                .remote_recv_time()
+                .unwrap()
+        };
+
+        let first = apply(0, 0x00ff_fffe);
+        let after_wrap = apply(2, 0);
+        let late_before_wrap = apply(1, 0x00ff_ffff);
+        let latest = apply(3, 1);
+
+        let tick = Duration::from_millis(64);
+        assert_eq!(late_before_wrap, first + tick);
+        assert_eq!(after_wrap, first + tick * 2);
+        assert_eq!(latest, first + tick * 3);
+    }
+
+    #[test]
+    fn reference_wrap_ignores_loss_duplicates_unmatched_and_ambiguous_reports() {
+        let now = Instant::now();
+        let mut register = TwccSendRegister::new(8);
+        for seq in 0..4u64 {
+            register.register_seq(TwccPacketId::new(seq), now, 800);
+        }
+        let pre_wrap = REFERENCE_TIME_MASK;
+        let mut initial = received(0, 1);
+        initial.reference_time = pre_wrap;
+        assert_eq!(register.apply_report(initial, now).unwrap().count(), 1);
+        let clock = register.reference_clock.unwrap();
+
+        let mut loss = received(1, 1);
+        loss.reference_time = 8;
+        loss.chunks = [PacketChunk::Run(PacketStatus::NotReceived, 1)].into();
+        loss.delta.clear();
+        let sequence = register.apply_report(loss, now).unwrap().next().unwrap();
+        assert!(sequence.remote_recv_time().is_none());
+        assert_eq!(register.reference_clock, Some(clock));
+
+        let mut duplicate = received(0, 1);
+        duplicate.reference_time = 8;
+        assert_eq!(register.apply_report(duplicate, now).unwrap().count(), 0);
+        assert_eq!(register.reference_clock, Some(clock));
+
+        let mut unknown = received(31, 1);
+        unknown.reference_time = 8;
+        assert!(register.apply_report(unknown, now).is_none());
+        assert_eq!(register.reference_clock, Some(clock));
+
+        let mut ambiguous = received(2, 1);
+        ambiguous.reference_time = pre_wrap - REFERENCE_TIME_MODULUS / 2;
+        assert!(register.apply_report(ambiguous, now).is_none());
+        assert_eq!(register.reference_clock, Some(clock));
+
+        let mut good = received(2, 1);
+        good.reference_time = 0;
+        assert_eq!(register.apply_report(good, now).unwrap().count(), 1);
+        assert_eq!(
+            register.reference_clock,
+            Some((0, clock.1 + Duration::from_millis(64)))
+        );
+    }
+
+    #[test]
+    fn builds_reference_wrap_with_the_actual_receive_time_delta() {
+        let mut register = TwccRecvRegister::new(8);
+        let now = Instant::now();
+        register.update_seq(0.into(), now);
+        assert_eq!(register.build_report(1000).unwrap().reference_time, 0);
+
+        let wrap = Duration::from_millis((1u64 << 24) * 64);
+        register.update_seq(1.into(), now + wrap + Duration::from_millis(7));
+        let report = register.build_report(1000).unwrap();
+
+        assert_eq!(report.reference_time, 0);
+        assert_eq!(report.delta[0], Delta::Small(28));
     }
 
     #[test]
