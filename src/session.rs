@@ -1281,7 +1281,9 @@ impl Session {
                         );
                         overusing = bwe.is_overusing();
                         revoke_revalidated_headroom |= on_nominated_route
-                            && fresh_evidence && (overusing || bwe.holds_recovery());
+                            && fresh_evidence
+                            && (overusing || bwe.holds_recovery()
+                                || evidence.is_some_and(|decision| decision.is_congestion()));
                         let estimate = evidence.and_then(|evidence| {
                             let rate = bwe.evidence_bitrate(evidence)?;
                             let raw_bps = u32::try_from(rate.as_u64()).ok()?;
