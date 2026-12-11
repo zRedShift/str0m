@@ -1149,7 +1149,7 @@ impl Session {
                     let changed = self.twcc_tx_register.apply_report_on_route(
                         twcc,
                         now,
-                        nominated,
+                        nominated && fresh_evidence,
                         |record, receipt| {
                             if receipt.is_some() && observation_epoch.is_none() {
                                 return;
@@ -3539,11 +3539,12 @@ mod tests {
             .enable_bwe(Some(seed))
             .set_bounded_bwe_probing(true);
 
-        for (name, nominated, retired, stale, revokes) in [
-            ("fresh loss", true, false, false, true),
-            ("off-route loss", false, false, false, false),
-            ("retired PT loss", true, true, false, false),
-            ("stale loss", true, false, true, false),
+        for (name, nominated, retired, stale, replay, revokes) in [
+            ("fresh loss", true, false, false, false, true),
+            ("off-route loss", false, false, false, false, false),
+            ("retired PT loss", true, true, false, false, false),
+            ("stale loss", true, false, true, false, false),
+            ("replayed off-route loss", true, false, false, true, false),
         ] {
             let (mut session, mid, pt, retired_pt, stored) =
                 session_with_stored_ordinary_headroom(start, proof_at, &config);
@@ -3575,7 +3576,16 @@ mod tests {
             }
             let report = receiver.build_report(100).unwrap();
             assert_eq!(report.status_count, 3);
-            test_rtcp(&mut session, feedback_at, &[&report], nominated);
+            if replay {
+                let mut bytes = [0; 200];
+                let size = report.write_to(&mut bytes);
+                let protected = session.srtp_tx.as_mut().unwrap().protect_rtcp(&bytes[..size]);
+                session.handle_rtcp(feedback_at - Duration::from_millis(5), &protected, false, None,
+                    &mut Readiness::idle().wake()).unwrap();
+                session.handle_rtcp(feedback_at, &protected, true, None, &mut Readiness::idle().wake()).unwrap();
+            } else {
+                test_rtcp(&mut session, feedback_at, &[&report], nominated);
+            }
 
             let bwe = session.bwe.as_ref().unwrap();
             assert!(!bwe.is_overusing(), "{name}");
@@ -3587,6 +3597,11 @@ mod tests {
                 "{name}",
             );
             assert_eq!(session.egress_loss_reported_at, revokes.then_some(feedback_at), "{name}");
+            if replay {
+                let new_index_at = feedback_at + Duration::from_millis(1);
+                test_rtcp(&mut session, new_index_at, &[&report], true);
+                assert_eq!(session.egress_loss_reported_at, Some(new_index_at));
+            }
             session.start_egress_observation(feedback_at + Duration::from_millis(1));
             assert_eq!(session.egress_loss_reported_at, None, "{name}");
         }
