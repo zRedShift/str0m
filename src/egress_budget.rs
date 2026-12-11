@@ -244,6 +244,12 @@ impl EgressBudget {
         self.verified = None;
     }
 
+    pub(crate) fn is_saved_verification(&self, route: u64, mid: Mid, pt: Pt, measured_at: Instant) -> bool {
+        self.route_epoch() == Some(route) && self.verified.is_some_and(|v|
+            v.measured_at == measured_at && (v.primary.mid, v.primary.pt) == (mid, pt)
+            && self.acknowledges_current_primary(v.primary))
+    }
+
     pub(crate) fn clear_verification(&mut self, id: crate::rtp_::TwccClusterId) {
         if self.verified.is_some_and(|o| o.verification_cluster == Some(id)) { self.verified = None; }
     }

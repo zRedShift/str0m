@@ -2482,6 +2482,12 @@ impl Rtc {
             .flatten()
     }
 
+    /// Whether a just-read selected video observation originated in this
+    /// route's bounded saved-target verification cluster.
+    pub fn is_saved_verification(&self, route: u64, mid: Mid, pt: Pt, measured_at: Instant) -> bool {
+        self.has_current_egress_nomination() && self.session.is_saved_verification(route, mid, pt, measured_at)
+    }
+
     /// Return the last qualifying current-route video budget after tracked
     /// audio and RTX costs, in RTP body units. Requires one outgoing video
     /// media line and new primary feedback for a packet sent after admission.

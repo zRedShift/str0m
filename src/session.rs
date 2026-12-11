@@ -199,6 +199,7 @@ struct VerificationOriginal {
 #[derive(Clone, Copy)]
 struct VideoRecoveryProbe {
     verification_until: Option<Instant>,
+    verification_completed: bool,
     original: Option<VerificationOriginal>,
     target: Bitrate,
     media: (Mid, Pt),
@@ -1935,7 +1936,9 @@ impl Session {
             // This path carries its own scoped authorization. A key or cost
             // update may reassert the budget while feedback is in flight.
             // Revocation of a grant is explicit at its caller; zero mutes it.
-            if desired < probe.target { self.cancel_video_recovery_probe(); }
+            if desired.is_zero() || (!probe.verification_completed && desired < probe.target) {
+                self.cancel_video_recovery_probe();
+            }
         } else if !desired.is_zero() {
             self.cancel_video_recovery_probe();
         }
@@ -2103,6 +2106,10 @@ impl Session {
         }
     }
 
+    pub(crate) fn is_saved_verification(&self, route: u64, mid: Mid, pt: Pt, measured_at: Instant) -> bool {
+        self.egress_budget.is_saved_verification(route, mid, pt, measured_at)
+    }
+
     pub fn request_video_recovery_probe(
         &mut self,
         mid: Mid,
@@ -2143,6 +2150,7 @@ impl Session {
         }) else { return false; };
         self.video_recovery_probe = Some(VideoRecoveryProbe {
             verification_until,
+            verification_completed: false,
             original,
             target,
             media: (mid, pt),
@@ -2249,6 +2257,7 @@ impl Session {
             }
         {
             if probe.verification_until.is_some() {
+                probe.verification_completed = true;
                 tracing::debug!(cluster=?probe.cluster, measured_bps=pending.raw_bps, published_bps=rate.as_u64(), "Confirmed saved video verification cluster");
             }
             self.egress_budget.observe_confirmed_recovery(
