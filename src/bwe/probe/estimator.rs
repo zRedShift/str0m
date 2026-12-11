@@ -161,6 +161,8 @@ impl ProbeEstimator {
                 continue;
             };
 
+            tracing::debug!(target: "webrtc_io::probe_witness", cluster = *cluster, twcc = *record.seq(),
+                bytes = record.size(), received = record.remote_recv_time().is_some(), "probe member");
             let did_update = state.update(record);
 
             if did_update {
@@ -213,6 +215,12 @@ impl ProbeEstimator {
             }
 
             let result = s.do_calculate_bitrate();
+            let send_us = s.first_send_time.zip(s.last_send_time).map(|(a,b)| b.saturating_duration_since(a).as_micros() as u64);
+            let recv_us = s.first_recv_time.zip(s.last_recv_time).map(|(a,b)| b.saturating_duration_since(a).as_micros() as u64);
+            tracing::debug!(target: "webrtc_io::probe_witness", cluster = *s.config.cluster(),
+                target_bps = s.config.target_bitrate().as_u64(), n = s.packet_count,
+                bytes = s.total_bytes.as_bytes_usize(), last_send_bytes = s.size_last_send.as_bytes_usize(),
+                first_recv_bytes = s.size_first_receive.as_bytes_usize(), send_us, recv_us, %result, "probe final");
             if let ProbeResult::Estimate(_) = result {
                 // Already logged in calculate_bitrate() during update().
             } else {
@@ -301,6 +309,11 @@ impl ProbeEstimatorState {
             return None;
         }
         let result = self.do_calculate_bitrate();
+        let send_us = self.first_send_time.zip(self.last_send_time).map(|(a,b)| b.saturating_duration_since(a).as_micros() as u64);
+        let recv_us = self.first_recv_time.zip(self.last_recv_time).map(|(a,b)| b.saturating_duration_since(a).as_micros() as u64);
+        tracing::debug!(target: "webrtc_io::probe_witness", cluster = *self.config.cluster(),
+            n = self.packet_count, bytes = self.total_bytes.as_bytes_usize(), last_send_bytes = self.size_last_send.as_bytes_usize(),
+            first_recv_bytes = self.size_first_receive.as_bytes_usize(), send_us, recv_us, %result, "probe sample");
 
         let ProbeResult::Estimate(bitrate) = result else {
             return None;

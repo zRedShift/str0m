@@ -371,6 +371,12 @@ impl SendSideBandwidthEstimator {
         let mut latest_probe_result = None;
         for (config, mut bitrate) in self.probe_estimator.update(send_records.iter().copied()) {
             if bounded || config.is_recovery_probe() {
+                tracing::debug!(target: "webrtc_io::probe_witness", cluster = *config.cluster(),
+                    raw = bitrate.as_u64(), target_bps = config.target_bitrate().as_u64(),
+                    prior = estimate_before_probe.map(|v| v.as_u64()),
+                    credited = (bitrate.min(config.target_bitrate()) * 0.90).as_u64(),
+                    accept_bounded_probe, fresh_ack, duplicate = self.last_accepted_probe == Some(config.cluster()),
+                    "probe decision");
                 if !accept_bounded_probe || !fresh_ack {
                     continue;
                 }
@@ -484,6 +490,12 @@ impl SendSideBandwidthEstimator {
         let new_probe_headroom = is_probe_result
             && delay_before_feedback.is_some_and(|previous| delay_estimate > previous)
             && estimate_before_probe.is_some_and(|previous| estimate > previous);
+        if latest_probe_cluster.is_some() || binding_delay_reduction || binding_loss_reduction {
+            tracing::debug!(target: "webrtc_io::probe_witness", cluster = latest_probe_cluster.map(|id| *id),
+                estimate = estimate.as_u64(), delay = delay_estimate.as_u64(),
+                prior = estimate_before_probe.map(|v| v.as_u64()), lost, count,
+                binding_delay_reduction, binding_loss_reduction, new_probe_headroom, new_overuse, "probe evidence");
+        }
         if binding_delay_reduction {
             Some(EgressEstimateEvidence::DelayOveruse)
         } else if binding_loss_reduction {

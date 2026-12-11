@@ -368,6 +368,8 @@ impl ProbeControl {
             return None;
         }
         self.bounded_confirmed_at = None;
+        tracing::debug!(target: "webrtc_io::probe_witness", goal = desired.as_u64(), current = estimate.as_u64(),
+            target_bps = target.as_u64(), scale, "bounded schedule");
         self.queue_probe(target, ProbeKind::PeriodicAlr, desired, now);
         self.next_timeout = now + MIN_TIME_BETWEEN_ALR_PROBES;
         self.pending.pop_front()

@@ -498,6 +498,8 @@ impl Session {
         if let Some(probe_config) = bwe.handle_timeout(now, do_probe) {
             // Only start the probe in the pacer if the estimator accepted it.
             if bwe.start_probe(probe_config, now) {
+                tracing::debug!(target: "webrtc_io::probe_witness", cluster = *probe_config.cluster(),
+                    target_bps = probe_config.target_bitrate().as_u64(), "probe start");
                 #[cfg(feature = "_internal_test_exports")]
                 {
                     self.pending_probe = Some(probe_config);
@@ -597,6 +599,11 @@ impl Session {
 
     fn expire_video_recovery_probe(&mut self, now: Instant) {
         if self.video_recovery_deadline().is_some_and(|deadline| now >= deadline) {
+            if let Some(probe) = self.video_recovery_probe {
+                tracing::debug!(target: "webrtc_io::probe_witness", cluster = *probe.cluster,
+                    awaiting_primary = probe.pending.is_some(), completed = probe.verification_completed,
+                    "selected probe expired");
+            }
             self.cancel_video_recovery_probe();
         }
     }
@@ -1444,6 +1451,10 @@ impl Session {
         // Not in the above if due to lifetime issues, still okay because the method
         // doesn't do anything when BWE isn't configured.
         if invalidate_recovery {
+            if let Some(probe) = self.video_recovery_probe {
+                tracing::debug!(target: "webrtc_io::probe_witness", cluster = *probe.cluster,
+                    "selected probe invalidated by feedback");
+            }
             self.cancel_video_recovery_probe();
         } else if confirms_recovery {
             self.confirm_video_recovery(now);
@@ -1796,6 +1807,9 @@ impl Session {
         }
         if twcc_enabled {
             let mut packet_id = if let Some(cluster) = cluster_id {
+                tracing::debug!(target: "webrtc_io::probe_witness", cluster = *cluster, twcc = twcc_seq,
+                    ssrc = *header.ssrc, seq = seq_no.as_u16(), pt = *header.payload_type, payload_size,
+                    "probe serialized");
                 TwccPacketId::with_cluster(twcc_seq, cluster)
             } else {
                 TwccPacketId::new(twcc_seq)
@@ -2173,11 +2187,11 @@ impl Session {
         until: Instant, now: Instant, template_scope: Option<Instant>,
     ) -> bool {
         if now >= until || !self.can_measure_selected_video(mid, pt, not_before, now, template_scope.is_some()) {
-            tracing::debug!(?mid, ?pt, "Video verification missing current route or feedback admission");
+            tracing::debug!(target: "webrtc_io::probe_witness", payload_type = *pt, "Video verification missing current route or feedback admission");
             return false;
         }
         let Some(target) = self.bwe.as_ref().and_then(|bwe| bwe.bounded_verification_target(gross_minimum, ceiling, now)) else {
-            tracing::debug!(?mid, ?pt, "Video verification target outside current bounded BWE");
+            tracing::debug!(target: "webrtc_io::probe_witness", payload_type = *pt, "Video verification target outside current bounded BWE");
             return false;
         };
         self.start_selected_recovery(mid, pt, target, not_before, now, Some(until), template_scope)
@@ -2202,22 +2216,24 @@ impl Session {
                 && self.active_egress_first_twcc.is_some_and(|first|
                     o.primary.seq >= first.max(self.recovery_reset_first_twcc.unwrap_or(first)))
                 && self.egress_budget.acknowledges_current_primary(o.primary)) else {
-                tracing::debug!(?mid, ?pt, "Video verification missing an acknowledged source packet");
+                tracing::debug!(target: "webrtc_io::probe_witness", payload_type = *pt, "Video verification missing an acknowledged source packet");
                 return false;
             };
             let Some((size, queued_at)) = self.streams.stream_tx(&o.ssrc).filter(|s| s.rtx() == Some(o.rtx_ssrc))
                 .and_then(|s| s.verification_body(o.seq, pt, o.primary.seq, owner_selected.then_some(now))) else {
-                tracing::debug!(?mid, ?pt, "Video verification source packet cannot be replayed");
+                tracing::debug!(target: "webrtc_io::probe_witness", payload_type = *pt, "Video verification source packet cannot be replayed");
                 return false;
             };
             if template_scope.is_some_and(|scope| queued_at < scope) {
-                tracing::debug!(?mid, ?pt, "Video verification source packet predates the selected scope");
+                tracing::debug!(target: "webrtc_io::probe_witness", payload_type = *pt, "Video verification source packet predates the selected scope");
                 return false;
             }
             if !Self::verification_train_fits(size, target) {
-                tracing::debug!(?mid, ?pt, size, target_bps=target.as_u64(), "Video verification source packet exceeds train budget");
+                tracing::debug!(target: "webrtc_io::probe_witness", payload_type = *pt, size, target_bps=target.as_u64(), "Video verification source packet exceeds train budget");
                 return false;
             }
+            tracing::debug!(target: "webrtc_io::probe_witness", size, target_bps = target.as_u64(),
+                original_twcc = *o.primary.seq, "selected probe template fits");
             Some(o)
         } else { None };
         let Some(config) = self.bwe.as_mut().and_then(|bwe| match verification_until {
@@ -2238,7 +2254,7 @@ impl Session {
             pending: None,
         });
         if verification_until.is_some() {
-            tracing::debug!(?mid, ?pt, cluster=?config.cluster(), target_bps=target.as_u64(),
+            tracing::debug!(target: "webrtc_io::probe_witness", payload_type = *pt, cluster = *config.cluster(), target_bps = target.as_u64(),
                 original_rtp=original.map(|o| *o.seq), original_twcc=original.map(|o| *o.primary.seq),
                 original_ssrc=original.map(|o| *o.ssrc),
                 original_age_ms=original.map(|o| now.saturating_duration_since(o.primary.sent_at).as_millis() as u64),
@@ -2290,6 +2306,8 @@ impl Session {
         let Some(primary) = self.recent_legacy_primary_ack(probe.media, probe.not_before, now) else {
             return;
         };
+        tracing::debug!(target: "webrtc_io::probe_witness", cluster = *probe.cluster,
+            raw_bps, witness_twcc = *primary.seq, "selected probe awaits independent primary");
         // Once the train has completed, give confirmation its own time within
         // this measurement's original lifetime rather than the train deadline.
         self.video_recovery_probe = Some(VideoRecoveryProbe {
@@ -2337,7 +2355,9 @@ impl Session {
         {
             if probe.verification_until.is_some() {
                 probe.verification_completed = true;
-                tracing::debug!(cluster=?probe.cluster, measured_bps=pending.raw_bps, published_bps=rate.as_u64(), "Confirmed saved video verification cluster");
+                tracing::debug!(target: "webrtc_io::probe_witness", cluster = *probe.cluster,
+                    measured_bps = pending.raw_bps, published_bps = rate.as_u64(),
+                    "Confirmed saved video verification cluster");
             }
             self.egress_budget.observe_confirmed_recovery(
                 pending.primary,
