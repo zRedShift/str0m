@@ -117,6 +117,8 @@ pub struct StreamTx {
     /// The last seq_no that we sent, either by increasing seq_no ourselves (media API), or by
     /// direct RTP mode writing.
     last_sent_seq_no: SeqNo,
+    /// Direct RTP writes can send older packets after newer ones.
+    highest_primary_seq: Option<SeqNo>,
     partial_rtp_timestamp: Option<u32>,
 
     /// When we last sent something for this encoded stream, packet or RTCP.
@@ -393,6 +395,7 @@ impl StreamTx {
             seq_no: SeqNo::default(),
             seq_no_rtx: SeqNo::default(),
             last_sent_seq_no: SeqNo::default(),
+            highest_primary_seq: None,
             partial_rtp_timestamp: None,
             last_used: already_happened(),
             rtp_and_wallclock: None,
@@ -605,26 +608,43 @@ impl StreamTx {
         self.poll_selected_packet(now, exts, twcc, params, buf, None)
     }
 
-    pub(crate) fn bind_verification_original(&mut self, seq: SeqNo, pt: Pt, transport: crate::rtp_::TwccSeq) -> bool {
+    pub(crate) fn bind_verification_original(
+        &mut self, seq: SeqNo, pt: Pt, transport: crate::rtp_::TwccSeq, retain_at: Option<Instant>,
+    ) -> bool {
         if !self.has_verification_original(seq, pt) { return false; }
-        self.rtx_cache.bind_verification(seq, transport);
+        self.rtx_cache.bind_verification(seq, transport, retain_at);
         true
     }
 
-    pub(crate) fn verification_matches(&mut self, seq: SeqNo, pt: Pt, transport: crate::rtp_::TwccSeq) -> bool {
-        self.rtx_cache.verification_matches(seq, transport) && self.has_verification_original(seq, pt)
+    pub(crate) fn acknowledge_verification_original(&mut self, seq: SeqNo, transport: crate::rtp_::TwccSeq) -> bool {
+        self.rtx_cache.acknowledge_verification(seq, transport)
     }
 
-    pub(crate) fn verification_body_size(&mut self, seq: SeqNo, pt: Pt, transport: crate::rtp_::TwccSeq) -> Option<usize> {
-        if !self.verification_matches(seq, pt, transport) { return None; }
-        Some(self.rtx_cache.get_cached_packet_by_seq_no(seq)?.payload.len() + 2)
+    fn can_send_verification_original(&self, seq: SeqNo, pt: Pt, retained: bool) -> bool {
+        self.rtx.is_some() && self.pt_for_padding == Some(pt)
+            && (!retained || self.highest_primary_seq.and_then(|highest| (*highest).checked_sub(*seq))
+                .is_some_and(|age| age < (1 << 15)))
     }
 
-    pub(crate) fn has_verification_original(&mut self, seq: SeqNo, pt: Pt) -> bool {
+    pub(crate) fn verification_body(
+        &mut self, seq: SeqNo, pt: Pt, transport: crate::rtp_::TwccSeq, retained_at: Option<Instant>,
+    ) -> Option<(usize, Instant)> {
+        if !self.can_send_verification_original(seq, pt, retained_at.is_some()) { return None; }
+        let max = self.mtu_warn.saturating_sub(MAX_RTP_OVERHEAD + 2);
+        let packet = self.rtx_cache.verification_packet(seq, transport, retained_at)?;
+        Self::is_verification_original(packet, pt, max).then_some((packet.payload.len() + 2, packet.timestamp))
+    }
+
+    fn has_verification_original(&mut self, seq: SeqNo, pt: Pt) -> bool {
         let max = self.mtu_warn.saturating_sub(MAX_RTP_OVERHEAD + 2);
         self.rtx.is_some() && self.pt_for_padding == Some(pt)
             && self.rtx_cache.get_cached_packet_by_seq_no(seq).is_some_and(|pkt|
-                pkt.nackable && !pkt.header.marker && pkt.header.payload_type == pt && (1000..=max).contains(&pkt.payload.len()))
+                Self::is_verification_original(pkt, pt, max))
+    }
+
+    fn is_verification_original(pkt: &RtpPacket, pt: Pt, max: usize) -> bool {
+        pkt.nackable && !pkt.header.marker && pkt.header.payload_type == pt
+            && (1000..=max).contains(&pkt.payload.len())
     }
 
     pub(crate) fn poll_selected_packet(
@@ -634,7 +654,7 @@ impl StreamTx {
         twcc: Option<&mut u64>,
         params: &[PayloadParams],
         buf: &mut Vec<u8>,
-        verification_original: Option<(SeqNo, Pt, crate::rtp_::TwccSeq)>,
+        verification_original: Option<(SeqNo, Pt, crate::rtp_::TwccSeq, bool)>,
     ) -> Option<PacketReceipt> {
         let mid = self.midrid.mid();
         let rid = self.midrid.rid();
@@ -646,9 +666,11 @@ impl StreamTx {
         let remote_acked_ssrc = self.remote_acked_ssrc;
         let remote_acked_rtx_ssrc = self.remote_acked_rtx_ssrc;
 
-        let (next, is_padding) = if let Some((original, pt, transport)) = verification_original {
-            if twcc.is_none() || !self.rtx_cache.verification_matches(original, transport) || !self.has_verification_original(original, pt) { return None; }
-            let pkt = self.rtx_cache.get_cached_packet_by_seq_no(original)?;
+        let (next, is_padding) = if let Some((original, pt, transport, retained)) = verification_original {
+            if twcc.is_none() || !self.can_send_verification_original(original, pt, retained) { return None; }
+            let max = self.mtu_warn.saturating_sub(MAX_RTP_OVERHEAD + 2);
+            let pkt = self.rtx_cache.verification_packet(original, transport, retained.then_some(now))?;
+            if !Self::is_verification_original(pkt, pt, max) { return None; }
             (NextPacket { kind: NextPacketKind::Resend(original), seq_no: self.seq_no_rtx.inc(), pkt }, true)
         } else if let Some(next) = self.poll_packet_resend(now) {
             (next, false)
@@ -866,6 +888,7 @@ impl StreamTx {
         }
         if kind == NextPacketKind::Regular {
             self.last_sent_seq_no = seq_no;
+            self.highest_primary_seq = Some(self.highest_primary_seq.map_or(seq_no, |highest| highest.max(seq_no)));
             self.partial_rtp_timestamp = (!header.marker).then_some(header.timestamp);
             self.regular_rtp_polls += 1;
         }
@@ -898,6 +921,8 @@ impl StreamTx {
             self.serialized_sr_anchor = Some((pkt.time, media_wallclock));
             if pkt.nackable {
                 self.rtx_cache.cache_sent_packet(pkt, now);
+            } else {
+                self.rtx_cache.forget_verification(pkt.seq_no);
             }
         }
 
@@ -1577,6 +1602,7 @@ impl StreamTx {
         // Reset sequence numbers
         self.seq_no = SeqNo::default();
         self.seq_no_rtx = SeqNo::default();
+        self.highest_primary_seq = None;
 
         // Reset timing related fields
         self.last_used = already_happened();
@@ -1832,12 +1858,14 @@ mod test {
         };
         stream.rtx_cache.cache_sent_packet(make(29), now);
         stream.pt_for_padding = Some(pt);
-        assert!(stream.bind_verification_original(osn, pt, accepted));
+        stream.highest_primary_seq = Some(osn);
+        assert!(stream.bind_verification_original(osn, pt, accepted, Some(now)));
+        assert!(stream.acknowledge_verification_original(osn, accepted));
         stream.handle_nack(std::iter::once(crate::rtp_::NackEntry { pid: 44, blp: 0 }), now, None);
         let mut transport = 400u64;
         let mut buf = Vec::new();
         let receipt = stream.poll_selected_packet(now, &ExtensionMap::empty(), Some(&mut transport),
-            codecs.params(), &mut buf, Some((osn, pt, accepted))).unwrap();
+            codecs.params(), &mut buf, Some((osn, pt, accepted, false))).unwrap();
         assert!(receipt.is_padding && !receipt.header.has_padding);
         assert_eq!(receipt.header.ssrc, 43.into());
         assert_eq!(receipt.header.payload_type, payload.resend().unwrap());
@@ -1845,10 +1873,29 @@ mod test {
         assert_eq!(&body[..2], &(44u16.to_be_bytes()));
         assert_eq!(&body[2..], &vec![29; 1080]);
         assert!(stream.poll_packet_resend(now).is_some(), "pending repair remains independent");
-        stream.rtx_cache.cache_sent_packet(make(31), now);
-        assert!(!stream.verification_matches(osn, pt, accepted), "same extended RTP ID replacement invalidates the ACK");
-        assert!(stream.poll_selected_packet(now, &ExtensionMap::empty(), Some(&mut transport),
-            codecs.params(), &mut buf, Some((osn, pt, accepted))).is_none());
+
+        let later = now + Duration::from_secs(5);
+        stream.rtx_cache.remove_old_packets(later);
+        assert!(stream.rtx_cache.get_cached_packet_by_seq_no(osn).is_none());
+        assert!(stream.verification_body(osn, pt, accepted, None).is_none());
+        let replay = stream.poll_selected_packet(later, &ExtensionMap::empty(), Some(&mut transport),
+            codecs.params(), &mut buf, Some((osn, pt, accepted, true))).unwrap();
+        assert_eq!(replay.header.timestamp, receipt.header.timestamp);
+        assert_ne!(replay.header.sequence_number, receipt.header.sequence_number);
+        assert_eq!(replay.header.ssrc, receipt.header.ssrc);
+        let replay_body = &buf[replay.header.header_len..];
+        assert_eq!(&replay_body[..2], &44u16.to_be_bytes());
+        assert_eq!(&replay_body[2..], &vec![29; 1080]);
+        assert!(stream.verification_body(osn, pt, accepted, Some(now + Duration::from_secs(15))).is_none());
+        stream.last_sent_seq_no = osn;
+        stream.highest_primary_seq = Some((*osn + (1 << 15)).into());
+        assert!(stream.verification_body(osn, pt, accepted, Some(later)).is_none(),
+            "the original OSN is ambiguous across half the sequence space");
+        stream.highest_primary_seq = Some(osn);
+        stream.rtx_cache.cache_sent_packet(make(31), later);
+        assert!(stream.poll_selected_packet(later, &ExtensionMap::empty(), Some(&mut transport),
+            codecs.params(), &mut buf, Some((osn, pt, accepted, true))).is_none(),
+            "same extended RTP ID replacement invalidates the ACK");
     }
 
     #[test]

@@ -404,6 +404,17 @@ impl StreamRx {
         }
     }
 
+    pub(crate) fn extend_repair_original(
+        &mut self, header: &RtpHeader, max_seq_lookup: impl Fn(Ssrc) -> Option<SeqNo>,
+    ) -> Option<SeqNo> {
+        // Only a primary arrival can consume an explicit sequence reset.
+        if self.reset_roc.is_some() {
+            return None;
+        }
+        let seq = self.extend_seq(header, false, max_seq_lookup);
+        self.is_new_packet(false, seq).then_some(seq)
+    }
+
     fn remember_recent(&mut self, seq_no: SeqNo, time: u64) {
         self.red_recent.push_back((seq_no, time));
         while self.red_recent.len() > RED_RECENT_PACKETS {
@@ -592,10 +603,14 @@ impl StreamRx {
 
         // `payload` may be narrower than what was on the wire (RED unwrapped to its primary
         // block); count what was received, matching the sender's egress accounting.
-        self.stats.bytes += wire_payload_len as u64;
-        self.stats.packets += 1;
+        self.account_rtp_payload(wire_payload_len);
 
         packet
+    }
+
+    pub(crate) fn account_rtp_payload(&mut self, wire_payload_len: usize) {
+        self.stats.bytes += wire_payload_len as u64;
+        self.stats.packets += 1;
     }
 
     /// Build an [`RtpPacket`] WITHOUT counting it in receive stats. Used for RFC 2198
@@ -1314,6 +1329,21 @@ mod tests {
             }),
             now + Duration::from_millis(750)
         );
+    }
+
+    #[test]
+    fn duplicate_repair_leaves_the_primary_clock_and_pending_reset_alone() {
+        let mut stream = stream_with(&[(10, 0), (12, 1920)]);
+        let clock = stream.last_time;
+        assert!(stream.extend_repair_original(&rtx_header(7, 10), |_| None).is_none());
+        assert_eq!(stream.last_time, clock);
+        assert_eq!(stream.extend_repair_original(&rtx_header(7, 11), |_| None), Some(11.into()));
+
+        stream.reset_roc = Some(1);
+        assert!(stream.extend_repair_original(&rtx_header(7, 11), |_| None).is_none());
+        assert_eq!(stream.reset_roc, Some(1));
+        assert_eq!(stream.extend_seq(&rtx_header(7, 13), false, |_| None), 65_549.into());
+        assert!(stream.reset_roc.is_none());
     }
 
     #[test]

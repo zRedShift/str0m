@@ -25,6 +25,7 @@ mod receive;
 pub(crate) mod register;
 pub(crate) mod register_nack;
 mod rtx_cache;
+pub(crate) use rtx_cache::VERIFICATION_TEMPLATE_AGE;
 pub(crate) mod rtx_cache_buf;
 mod send;
 mod send_queue;
@@ -40,7 +41,7 @@ pub(crate) struct StreamTimeoutConfig<'a> {
 /// Packet of RTP data.
 ///
 /// As emitted by [`Event::RtpPacket`][crate::Event::RtpPacket] when using rtp mode.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RtpPacket {
     /// Extended sequence number to avoid having to deal with ROC.
     pub seq_no: SeqNo,

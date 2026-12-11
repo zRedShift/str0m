@@ -10,13 +10,14 @@ use super::rtx_cache_buf::EvictingBuffer;
 
 const RTX_CACHE_SIZE_QUANTIZER: usize = 25;
 const RTX_CACHE_QUANTIZE_SLOTS: usize = DATAGRAM_MAX_PACKET_SIZE / RTX_CACHE_SIZE_QUANTIZER;
+pub(crate) const VERIFICATION_TEMPLATE_AGE: Duration = Duration::from_secs(15);
 
 #[derive(Debug)]
 pub(crate) struct RtxCache {
     // Data, new additions here probably need to be cleared in [`clear`].
     packet_by_seq_no: EvictingBuffer<CachedPacket>,
     next_repair_ticket: NonZeroU64,
-    verification_entries: [Option<(SeqNo, TwccSeq)>; 2],
+    verification_entries: [Option<VerificationEntry>; 2],
 
     // Technically we want [Option<SeqNo>; X] to indicate the absence of
     // a SeqNo. However We can half the storage space by using the sentinel
@@ -31,12 +32,19 @@ struct CachedPacket {
     repair_ticket: Option<NonZeroU64>,
 }
 
+#[derive(Debug)]
+struct VerificationEntry {
+    seq: SeqNo,
+    twcc: TwccSeq,
+    retained: Option<(Instant, Box<RtpPacket>)>,
+}
+
 impl RtxCache {
     pub fn new(max_packet_count: usize, max_packet_age: Duration) -> Self {
         Self {
             packet_by_seq_no: EvictingBuffer::new(10, max_packet_age, max_packet_count),
             next_repair_ticket: NonZeroU64::MIN,
-            verification_entries: [None; 2],
+            verification_entries: [None, None],
             seq_no_by_quantized_size: [SeqNo::MAX; RTX_CACHE_QUANTIZE_SLOTS],
         }
     }
@@ -44,9 +52,7 @@ impl RtxCache {
     pub fn cache_sent_packet(&mut self, packet: RtpPacket, now: Instant) {
         assert!(packet.nackable);
         let seq_no = packet.seq_no;
-        for slot in &mut self.verification_entries {
-            if slot.is_some_and(|(old, _)| old == seq_no) { *slot = None; }
-        }
+        self.forget_verification(seq_no);
         let quantized_size = packet.payload.len() / RTX_CACHE_SIZE_QUANTIZER;
         // Direct RTP can send the same packet again. The outstanding
         // repair follows a replacement of a resident entry, including when
@@ -69,12 +75,44 @@ impl RtxCache {
         Some(self.packet_by_seq_no.last_position()?.into())
     }
 
-    pub(super) fn bind_verification(&mut self, seq: SeqNo, twcc: TwccSeq) {
-        self.verification_entries = [Some((seq, twcc)), self.verification_entries[0]];
+    pub(super) fn bind_verification(&mut self, seq: SeqNo, twcc: TwccSeq, retain_at: Option<Instant>) {
+        let retained = retain_at.and_then(|now| {
+            let packet = &self.packet_by_seq_no.get(*seq)?.packet;
+            Some((now, Box::new(packet.clone())))
+        });
+        self.verification_entries[0] = Some(VerificationEntry { seq, twcc, retained });
     }
 
-    pub(super) fn verification_matches(&self, seq: SeqNo, twcc: TwccSeq) -> bool {
-        self.verification_entries.contains(&Some((seq, twcc)))
+    pub(super) fn acknowledge_verification(&mut self, seq: SeqNo, twcc: TwccSeq) -> bool {
+        if !self.verification_entries[0].as_ref().is_some_and(|entry| entry.seq == seq && entry.twcc == twcc) {
+            return false;
+        }
+        self.verification_entries[1] = self.verification_entries[0].take();
+        true
+    }
+
+    pub(super) fn forget_verification(&mut self, seq: SeqNo) {
+        for slot in &mut self.verification_entries {
+            if slot.as_ref().is_some_and(|entry| entry.seq == seq) {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(super) fn verification_packet(
+        &mut self,
+        seq: SeqNo,
+        twcc: TwccSeq,
+        retained_at: Option<Instant>,
+    ) -> Option<&mut RtpPacket> {
+        let entry = self.verification_entries[1].as_mut()
+            .filter(|entry| entry.seq == seq && entry.twcc == twcc)?;
+        if let Some((at, packet)) = &mut entry.retained && let Some(now) = retained_at {
+            return now.checked_duration_since(*at)
+                .filter(|age| *age < VERIFICATION_TEMPLATE_AGE)
+                .map(|_| packet.as_mut());
+        }
+        Some(&mut self.packet_by_seq_no.get_mut(*seq)?.packet)
     }
 
     pub fn get_cached_packet_by_seq_no(&mut self, seq_no: SeqNo) -> Option<&mut RtpPacket> {
@@ -144,6 +182,11 @@ impl RtxCache {
 
     pub(super) fn remove_old_packets(&mut self, now: Instant) {
         self.packet_by_seq_no.maybe_evict(now);
+        for entry in self.verification_entries.iter_mut().flatten() {
+            if entry.retained.as_ref().is_some_and(|(at, _)| now.saturating_duration_since(*at) >= VERIFICATION_TEMPLATE_AGE) {
+                entry.retained = None;
+            }
+        }
     }
 
     pub(crate) fn last_packet(&self) -> Option<&[u8]> {
@@ -152,7 +195,7 @@ impl RtxCache {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.verification_entries = [None; 2];
+        self.verification_entries = [None, None];
         self.packet_by_seq_no.clear();
         self.seq_no_by_quantized_size = [SeqNo::MAX; RTX_CACHE_QUANTIZE_SLOTS];
     }
@@ -180,6 +223,27 @@ mod test {
             last_sender_info: None,
             nackable: true,
         }
+    }
+
+    #[test]
+    fn unacknowledged_offers_cannot_replace_the_acknowledged_verification_template() {
+        let start = Instant::now();
+        let mut cache = RtxCache::new(20, Duration::from_secs(3));
+        for (seq, millis) in [(1, 0), (2, 4_000), (3, 6_000)] {
+            let now = after(start, millis);
+            cache.cache_sent_packet(packet(start, seq, millis), now);
+            cache.bind_verification(seq.into(), (seq + 100).into(), Some(now));
+            if seq == 1 {
+                assert!(cache.acknowledge_verification(seq.into(), (seq + 100).into()));
+            }
+        }
+        let now = after(start, 6_100);
+        assert!(cache.get_cached_packet_by_seq_no(1.into()).is_none());
+        assert!(cache.verification_packet(1.into(), 101.into(), Some(now)).is_some());
+        assert!(!cache.acknowledge_verification(2.into(), 102.into()));
+        assert!(cache.acknowledge_verification(3.into(), 103.into()));
+        assert!(cache.verification_packet(1.into(), 101.into(), Some(now)).is_none());
+        assert!(cache.verification_packet(3.into(), 103.into(), Some(now)).is_some());
     }
 
     #[test]

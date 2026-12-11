@@ -193,6 +193,7 @@ struct LastRrtr {
 struct VerificationOriginal {
     primary: PrimaryAck,
     ssrc: Ssrc,
+    rtx_ssrc: Ssrc,
     seq: SeqNo,
     epoch: u64,
 }
@@ -955,10 +956,14 @@ impl Session {
 
             let max_seq_lookup = make_max_seq_lookup(&self.max_rx_seq_lookup);
 
-            // Header has changed, which means we extend a new seq_no. This time
-            // without is_repair since this is the wrapped resend. This is the
-            // extended number of the main stream.
-            seq_no = stream.extend_seq(&header, false, max_seq_lookup);
+            // The outer RTX packet already counted for TWCC. A duplicate or
+            // retired original must leave main media timing and ROC untouched.
+            let Some(repaired) = stream.extend_repair_original(&header, max_seq_lookup) else {
+                self.media_bytes_rx += data.len() as u64;
+                stream.account_rtp_payload(data.len());
+                return;
+            };
+            seq_no = repaired;
 
             // header.ssrc is changed by un_rtx() above to be main SSRC.
             update_max_seq(&mut self.max_rx_seq_lookup, header.ssrc, seq_no);
@@ -1275,8 +1280,14 @@ impl Session {
                 if let Some(rtt) = report_rtt {
                     self.repair_rtt = Some((now, rtt));
                 }
-                if nominated && current_primary_scope && acknowledged_sample {
-                    self.verification_acked = self.verification_sample.take();
+                if nominated && current_primary_scope && acknowledged_sample
+                    && let Some(sample) = self.verification_sample.take()
+                    && self.streams.stream_tx(&sample.ssrc).is_some_and(|stream| {
+                        stream.rtx() == Some(sample.rtx_ssrc)
+                            && stream.acknowledge_verification_original(sample.seq, sample.primary.seq)
+                    })
+                {
+                    self.verification_acked = Some(sample);
                 }
                 if !nominated || !current_primary_scope {
                     // A generic ACK retains its first remote receive time. A
@@ -1689,6 +1700,7 @@ impl Session {
             self.invalidate_changed_video_recovery_binding();
             self.expire_video_recovery_probe(now);
         }
+        let retain_template = self.sending_video_mids().nth(1).is_some();
         let srtp_tx = self.srtp_tx.as_mut()?;
 
         // Figure out which, if any, queue to poll
@@ -1696,9 +1708,11 @@ impl Session {
         let (midrid, cluster_id) = self.pacer.poll_queue()?;
         let selected_recovery = midrid == MidRid(MID_PROBE, None)
             && self.video_recovery_probe.is_some_and(|probe| Some(probe.cluster) == cluster_id);
-        let original = self.video_recovery_probe.filter(|_| selected_recovery).and_then(|p| p.original);
-        let stream = if let Some(o) = original { self.streams.stream_tx(&o.ssrc) }
-            else { self.streams.stream_tx_by_midrid(midrid) };
+        let original = self.video_recovery_probe.filter(|_| selected_recovery)
+            .and_then(|p| p.original.map(|original| (original, p.owner_selected)));
+        let stream = if let Some((o, _)) = original {
+            self.streams.stream_tx(&o.ssrc).filter(|stream| stream.rtx() == Some(o.rtx_ssrc))
+        } else { self.streams.stream_tx_by_midrid(midrid) };
         let Some(stream) = stream else {
             if selected_recovery {
                 self.cancel_video_recovery_probe();
@@ -1728,7 +1742,7 @@ impl Session {
         let twcc = twcc_enabled.then_some(&mut self.twcc);
 
         let receipt = stream.poll_selected_packet(now, exts, twcc, params, buf,
-            original.map(|o| (o.seq, o.primary.pt, o.primary.seq)));
+            original.map(|(o, retained)| (o.seq, o.primary.pt, o.primary.seq, retained)));
         let Some(receipt) = receipt else {
             if selected_recovery {
                 self.cancel_video_recovery_probe();
@@ -1794,16 +1808,17 @@ impl Session {
                 self.egress_budget
                     .record_primary_send(mid, pt, params.spec(), twcc_seq.into());
                 packet_id = packet_id.with_primary_video(mid, pt);
-                if payload_size >= 1000 && cluster_id.is_none() && stream.rtx().is_some()
+                if payload_size >= 1000 && cluster_id.is_none()
+                    && let Some(rtx_ssrc) = stream.rtx()
                     && self.bwe.as_ref().is_some_and(|b| b.is_bounded())
                     && self.verification_sample.is_none_or(|p|
                         now.saturating_duration_since(p.primary.sent_at) > crate::bwe_::BOUNDED_PROBE_FEEDBACK_AGE)
                     && let Some(epoch) = self.egress_budget.route_epoch()
-                    && stream.bind_verification_original(seq_no, pt, twcc_seq.into())
+                    && stream.bind_verification_original(seq_no, pt, twcc_seq.into(), retain_template.then_some(now))
                 {
                     self.verification_sample = Some(VerificationOriginal {
                         primary: PrimaryAck { mid, pt, seq: twcc_seq.into(), sent_at: now },
-                        ssrc: stream.ssrc(), seq: seq_no, epoch });
+                        ssrc: stream.ssrc(), rtx_ssrc, seq: seq_no, epoch });
                 }
             }
             self.egress_budget
@@ -2133,13 +2148,13 @@ impl Session {
         if !self.can_request_video_recovery_probe(mid, pt, ceiling, not_before, now) {
             return false;
         }
-        self.start_selected_recovery(mid, pt, ceiling, not_before, now, None, false)
+        self.start_selected_recovery(mid, pt, ceiling, not_before, now, None, None)
     }
 
     pub(crate) fn request_bounded_video_verification(
         &mut self, mid: Mid, pt: Pt, gross_minimum: Bitrate, ceiling: Bitrate, not_before: Instant, until: Instant, now: Instant,
     ) -> bool {
-        self.start_bounded_verification(mid, pt, gross_minimum, ceiling, not_before, until, now, false)
+        self.start_bounded_verification(mid, pt, gross_minimum, ceiling, not_before, until, now, None)
     }
 
     pub(crate) fn request_selected_bounded_video_verification(
@@ -2150,26 +2165,59 @@ impl Session {
         // companion transmission out of the pending proof.
         let recent = now.checked_sub(crate::bwe_::BOUNDED_PROBE_FEEDBACK_AGE).unwrap_or(not_before);
         let admitted_since = not_before.max(recent);
-        self.start_bounded_verification(mid, pt, gross_minimum, ceiling, admitted_since, until, now, true)
+        self.start_bounded_verification(mid, pt, gross_minimum, ceiling, admitted_since, until, now, Some(not_before))
     }
 
-    fn start_bounded_verification(&mut self, mid: Mid, pt: Pt, gross_minimum: Bitrate, ceiling: Bitrate, not_before: Instant, until: Instant, now: Instant, owner_selected: bool) -> bool {
-        if now >= until || !self.can_measure_selected_video(mid, pt, not_before, now, owner_selected) { return false; }
-        let Some(target) = self.bwe.as_ref().and_then(|bwe| bwe.bounded_verification_target(gross_minimum, ceiling, now)) else { return false };
-        self.start_selected_recovery(mid, pt, target, not_before, now, Some(until), owner_selected)
+    fn start_bounded_verification(
+        &mut self, mid: Mid, pt: Pt, gross_minimum: Bitrate, ceiling: Bitrate, not_before: Instant,
+        until: Instant, now: Instant, template_scope: Option<Instant>,
+    ) -> bool {
+        if now >= until || !self.can_measure_selected_video(mid, pt, not_before, now, template_scope.is_some()) {
+            tracing::debug!(?mid, ?pt, "Video verification missing current route or feedback admission");
+            return false;
+        }
+        let Some(target) = self.bwe.as_ref().and_then(|bwe| bwe.bounded_verification_target(gross_minimum, ceiling, now)) else {
+            tracing::debug!(?mid, ?pt, "Video verification target outside current bounded BWE");
+            return false;
+        };
+        self.start_selected_recovery(mid, pt, target, not_before, now, Some(until), template_scope)
     }
 
-    fn start_selected_recovery(&mut self, mid: Mid, pt: Pt, target: Bitrate, not_before: Instant, now: Instant, verification_until: Option<Instant>, owner_selected: bool) -> bool {
+    fn start_selected_recovery(
+        &mut self, mid: Mid, pt: Pt, target: Bitrate, not_before: Instant, now: Instant,
+        verification_until: Option<Instant>, template_scope: Option<Instant>,
+    ) -> bool {
         let Some(witness) = self.recent_legacy_primary_ack((mid, pt), not_before, now) else { return false; };
+        let owner_selected = template_scope.is_some();
         let original = if verification_until.is_some() {
+            let max_age = if owner_selected {
+                crate::streams::VERIFICATION_TEMPLATE_AGE
+            } else {
+                crate::bwe_::BOUNDED_PROBE_FEEDBACK_AGE
+            };
             let Some(o) = self.verification_acked.filter(|o| o.primary.mid == mid && o.primary.pt == pt
-                && o.primary.sent_at >= not_before && now.saturating_duration_since(o.primary.sent_at) < crate::bwe_::BOUNDED_PROBE_FEEDBACK_AGE
+                && o.primary.sent_at >= template_scope.unwrap_or(not_before)
+                && now.checked_duration_since(o.primary.sent_at).is_some_and(|age| age < max_age)
                 && Some(o.epoch) == self.egress_route_epoch()
                 && self.active_egress_first_twcc.is_some_and(|first|
                     o.primary.seq >= first.max(self.recovery_reset_first_twcc.unwrap_or(first)))
-                && self.egress_budget.acknowledges_current_primary(o.primary)) else { return false; };
-            let Some(size) = self.streams.stream_tx(&o.ssrc).and_then(|s| s.verification_body_size(o.seq, pt, o.primary.seq)) else { return false; };
-            if !Self::verification_train_fits(size, target) { return false; }
+                && self.egress_budget.acknowledges_current_primary(o.primary)) else {
+                tracing::debug!(?mid, ?pt, "Video verification missing an acknowledged source packet");
+                return false;
+            };
+            let Some((size, queued_at)) = self.streams.stream_tx(&o.ssrc).filter(|s| s.rtx() == Some(o.rtx_ssrc))
+                .and_then(|s| s.verification_body(o.seq, pt, o.primary.seq, owner_selected.then_some(now))) else {
+                tracing::debug!(?mid, ?pt, "Video verification source packet cannot be replayed");
+                return false;
+            };
+            if template_scope.is_some_and(|scope| queued_at < scope) {
+                tracing::debug!(?mid, ?pt, "Video verification source packet predates the selected scope");
+                return false;
+            }
+            if !Self::verification_train_fits(size, target) {
+                tracing::debug!(?mid, ?pt, size, target_bps=target.as_u64(), "Video verification source packet exceeds train budget");
+                return false;
+            }
             Some(o)
         } else { None };
         let Some(config) = self.bwe.as_mut().and_then(|bwe| match verification_until {
@@ -2192,7 +2240,9 @@ impl Session {
         if verification_until.is_some() {
             tracing::debug!(?mid, ?pt, cluster=?config.cluster(), target_bps=target.as_u64(),
                 original_rtp=original.map(|o| *o.seq), original_twcc=original.map(|o| *o.primary.seq),
-                original_ssrc=original.map(|o| *o.ssrc), "Armed saved video verification cluster");
+                original_ssrc=original.map(|o| *o.ssrc),
+                original_age_ms=original.map(|o| now.saturating_duration_since(o.primary.sent_at).as_millis() as u64),
+                "Armed saved video verification cluster");
         }
         let epoch = self.egress_route_epoch();
         Self::stamp_egress_probe(&mut self.egress_probe_epochs, epoch, config.cluster());
@@ -4566,6 +4616,7 @@ mod tests {
         DualQueued,
         DualQueuedAfter,
         DualPastTail,
+        DualQuietTemplate,
         DualSent,
         WrongPtAtAdmission,
         WrongPtAtTerminal,
@@ -4583,7 +4634,7 @@ mod tests {
     #[test]
     fn selected_verification_handles_two_negotiated_senders_and_cancels_competing_video() {
         use RecoveryConfirmationCase::*;
-        for case in [DualClean, DualQueued, DualQueuedAfter, DualSent, DualPastTail] {
+        for case in [DualClean, DualQueued, DualQueuedAfter, DualSent, DualPastTail, DualQuietTemplate] {
             recovery_confirmation_case(case, true);
         }
     }
@@ -4677,7 +4728,7 @@ mod tests {
             })
             .unwrap()
             .pt();
-        let dual = matches!(case, DualClean | DualQueued | DualQueuedAfter | DualSent | DualPastTail);
+        let dual = matches!(case, DualClean | DualQueued | DualQueuedAfter | DualSent | DualPastTail | DualQuietTemplate);
         let companion: Mid = "aux".into();
         let aux_ssrc: Ssrc = 7777.into();
         if dual {
@@ -4711,9 +4762,10 @@ mod tests {
                 stream.handle_timeout(sent, || (selected, &session.codec_config));
                 let mut expected_twcc = seq;
                 let receipt = stream.poll_packet(sent, &exts, Some(&mut expected_twcc), session.codec_config.params(), &mut Vec::new()).unwrap();
-                assert!(stream.bind_verification_original(receipt.seq_no, pt, seq.into()));
+                assert!(stream.bind_verification_original(receipt.seq_no, pt, seq.into(), dual.then_some(sent)));
+                let rtx_ssrc = stream.rtx().unwrap();
                 session.verification_sample = Some(VerificationOriginal {
-                    epoch: session.egress_route_epoch().unwrap(), ssrc: video_ssrc, seq: receipt.seq_no,
+                    epoch: session.egress_route_epoch().unwrap(), ssrc: video_ssrc, rtx_ssrc, seq: receipt.seq_no,
                     primary: PrimaryAck { seq: seq.into(), mid: video, pt, sent_at: sent },
                 });
             }
@@ -4758,6 +4810,26 @@ mod tests {
         }
         recovery_rtcp(&mut session, armed_at, &[&report(&mut receiver)]);
         let ceiling = Bitrate::mbps(2);
+        if case == DualQuietTemplate {
+            let late = start + Duration::from_secs(5);
+            let template = session.verification_acked.unwrap();
+            let stream = session.streams.stream_tx(&video_ssrc).unwrap();
+            stream.write_rtp(RtpWrite::new(pt, 81u64.into(), 45_000, late, vec![2; 800]).nackable(true));
+            stream.handle_timeout(late, || (&session.medias[0], &session.codec_config));
+            let primary = stream.poll_packet(late, &exts, None, session.codec_config.params(), &mut Vec::new()).unwrap();
+            assert_ne!(primary.seq_no, template.seq);
+            assert!(stream.verification_body(template.seq, pt, template.primary.seq, None).is_none());
+            assert!(!session.request_selected_bounded_video_verification(
+                video, pt, Bitrate::kbps(700), ceiling, start, late + Duration::from_secs(1), late,
+            ), "an acknowledged template cannot replace fresh ordinary feedback");
+            new_primary(&mut session, &mut receiver, pt, late);
+            armed_at = late + Duration::from_millis(40);
+            recovery_rtcp(&mut session, armed_at, &[&report(&mut receiver)]);
+            assert!(!session.request_selected_bounded_video_verification(
+                video, pt, Bitrate::kbps(700), ceiling, late, armed_at + Duration::from_secs(1), armed_at,
+            ), "an older owner's template cannot start a trial");
+            assert!(session.video_recovery_retry_at.is_none());
+        }
         let until = if bounded && case == Expired { armed_at + Duration::from_millis(250) } else { armed_at + Duration::from_secs(5) };
         if case == WrongPtAtAdmission {
             assert!(
@@ -4794,6 +4866,11 @@ mod tests {
                     assert!(!accepted && session.video_recovery_retry_at.is_none()); return;
                 }
                 assert!(accepted);
+                if case == DualQuietTemplate {
+                    let original = session.video_recovery_probe.unwrap().original.unwrap();
+                    assert_eq!(original.primary.sent_at, start);
+                    assert_eq!(session.video_recovery_probe.unwrap().witness.sent_at, start + Duration::from_secs(5));
+                }
                 if case == DualPastTail {
                     assert_eq!(session.video_recovery_probe.unwrap().not_before, armed_at - crate::bwe_::BOUNDED_PROBE_FEEDBACK_AGE);
                 }
@@ -5067,7 +5144,7 @@ mod tests {
         }
         assert!(pending(&session).is_none(), "{case:?}");
         match case {
-            Clean | NearDeadline | NewerUnrelatedPt | DualClean | DualPastTail => {
+            Clean | NearDeadline | NewerUnrelatedPt | DualClean | DualPastTail | DualQuietTemplate => {
                 let proof = camera_poll(&session, confirmed_at)
                     .expect("fresh selected primary confirms headroom");
                 assert_eq!(proof.budget.measured_at, measured_at);
