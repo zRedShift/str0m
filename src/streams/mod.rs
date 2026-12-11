@@ -571,6 +571,10 @@ impl Streams {
             .collect()
     }
 
+    pub(crate) fn has_queued_primary(&self, mid: Mid) -> bool {
+        self.streams_tx.values().any(|s| s.mid() == mid && s.has_queued_primary())
+    }
+
     pub(crate) fn sole_primary_ssrc_tx(&self, mid: Mid) -> Option<Ssrc> {
         let mut streams = self.streams_tx.values().filter(|stream| stream.mid() == mid);
         let ssrc = streams.next()?.ssrc();

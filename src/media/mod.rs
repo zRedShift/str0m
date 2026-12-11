@@ -539,6 +539,8 @@ impl Media {
             )
     }
 
+    pub(crate) fn has_pending_payloads(&self) -> bool { !self.to_payload.is_empty() }
+
     pub(crate) fn oldest_pending_enqueue_time(&self, rid: Option<Rid>) -> Option<Instant> {
         self.to_payload
             .iter()

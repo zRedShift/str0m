@@ -615,6 +615,11 @@ impl StreamTx {
         self.rtx_cache.verification_matches(seq, transport) && self.has_verification_original(seq, pt)
     }
 
+    pub(crate) fn verification_body_size(&mut self, seq: SeqNo, pt: Pt, transport: crate::rtp_::TwccSeq) -> Option<usize> {
+        if !self.verification_matches(seq, pt, transport) { return None; }
+        Some(self.rtx_cache.get_cached_packet_by_seq_no(seq)?.payload.len() + 2)
+    }
+
     pub(crate) fn has_verification_original(&mut self, seq: SeqNo, pt: Pt) -> bool {
         let max = self.mtu_warn.saturating_sub(MAX_RTP_OVERHEAD + 2);
         self.rtx.is_some() && self.pt_for_padding == Some(pt)
@@ -1530,6 +1535,8 @@ impl StreamTx {
             }
         }
     }
+
+    pub(crate) fn has_queued_primary(&self) -> bool { !self.send_queue.is_empty() }
 
     pub(crate) fn oldest_unpolled_enqueue_time(&self) -> Option<Instant> {
         self.send_queue.oldest_unpolled_enqueue_time()

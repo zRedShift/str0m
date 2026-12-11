@@ -445,11 +445,19 @@ impl EgressBudget {
         not_before: Instant,
         accepts_primary: impl Fn(Mid, Pt, CodecSpec) -> bool,
     ) -> Option<QualifiedVideoEgressBudget> {
-        let verified_first = self.verified.is_some_and(|v| self.latest_decisive.is_none_or(|d|
+        self.read_qualified(now, not_before, true, accepts_primary)
+    }
+
+    pub(crate) fn read_qualified(
+        &self, now: Instant, not_before: Instant, include_verification: bool,
+        accepts_primary: impl Fn(Mid, Pt, CodecSpec) -> bool,
+    ) -> Option<QualifiedVideoEgressBudget> {
+        let verified = self.verified.filter(|_| include_verification);
+        let verified_first = verified.is_some_and(|v| self.latest_decisive.is_none_or(|d|
             v.measured_at > d.measured_at && (d.evidence.is_congestion() || v.raw_bps >= d.raw_bps)));
         let precedence = if verified_first {
-            [self.verified, self.latest_decisive, self.latest]
-        } else { [self.latest_decisive, self.verified, self.latest] };
+            [verified, self.latest_decisive, self.latest]
+        } else { [self.latest_decisive, verified, self.latest] };
         precedence.into_iter()
             .flatten()
             .filter(|observation| {
