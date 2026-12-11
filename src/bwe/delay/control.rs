@@ -76,8 +76,8 @@ impl DelayController {
                 // Got a new delay variation, add it to the trendline.
                 //
                 // IMPORTANT: Match WebRTC's TrendlineEstimator time base.
-                // WebRTC calls Detect/UpdateThreshold with `arrival_time_ms` (remote receive time),
-                // not the local "time we processed this feedback". Using the remote receive time
+                // WebRTC timestamps the variation at the packet opening the next group,
+                // using its remote receive time. Using that remote timestamp
                 // avoids threshold adaptation artifacts when many deltas are processed in one
                 // feedback batch (e.g. TWCC reports).
                 //
@@ -85,7 +85,7 @@ impl DelayController {
                 // between packets). Clock skew doesn't matter since we're measuring trends in
                 // delay variations, not absolute times.
                 self.trendline_estimator
-                    .add_delay_observation(delay_variation, delay_variation.last_remote_recv_time);
+                    .add_delay_observation(delay_variation, delay_variation.observation_time);
             }
         }
 
@@ -230,5 +230,67 @@ impl DelayController {
                 .map(|rtt| rtt * 2)
                 .unwrap_or(MAX_TWCC_GAP)
                 .min(UPDATE_INTERVAL * 2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DelayController;
+    use crate::bwe_::AckedPacket;
+    use crate::rtp_::{Bitrate, DataSize};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn recovered_delivery_burst_does_not_trigger_overuse() {
+        let start = Instant::now();
+        let mut delay = DelayController::new(Bitrate::mbps(2));
+        let mut previous_arrival = 0;
+        for seq in 0..130u64 {
+            let send = seq * 6;
+            let extra = if (80..86).contains(&seq) { 10 } else { 0 };
+            let arrival = (send + 20 + extra).max(previous_arrival + 5);
+            previous_arrival = arrival;
+
+            let feedback = start + Duration::from_millis(arrival + 10);
+            let packet = AckedPacket {
+                seq_no: seq.into(),
+                size: DataSize::from(450_usize),
+                local_send_time: start + Duration::from_millis(send),
+                remote_recv_time: start + Duration::from_millis(arrival),
+                local_recv_time: feedback,
+            };
+            let (rate, overuse) = delay.update(&[packet], Some(Bitrate::kbps(600)), None, feedback);
+            assert!(!overuse, "false overuse at packet {seq}, rate {rate:?}");
+        }
+        assert_eq!(delay.last_estimate(), Some(Bitrate::mbps(2)));
+    }
+
+    #[test]
+    fn rising_queue_still_triggers_a_prompt_rate_cut() {
+        let start = Instant::now();
+        let mut delay = DelayController::new(Bitrate::mbps(2));
+        let mut reduction = None;
+        for seq in 0..105u64 {
+            let send = seq * 10;
+            let arrival = send + 20 + seq.saturating_sub(60) * 4;
+            let feedback = start + Duration::from_millis(arrival + 10);
+            let packet = AckedPacket {
+                seq_no: seq.into(),
+                size: DataSize::from(750_usize),
+                local_send_time: start + Duration::from_millis(send),
+                remote_recv_time: start + Duration::from_millis(arrival),
+                local_recv_time: feedback,
+            };
+            let (rate, overuse) = delay.update(&[packet], Some(Bitrate::kbps(600)), None, feedback);
+            if overuse && rate.is_some_and(|rate| rate < Bitrate::mbps(2)) {
+                reduction = Some((send, rate));
+                break;
+            }
+        }
+        assert!(
+            reduction
+                .is_some_and(|(sent_ms, rate)| sent_ms <= 720 && rate == Some(Bitrate::kbps(510))),
+            "expected early response to sustained delay growth, observed {reduction:?}"
+        );
     }
 }

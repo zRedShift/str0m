@@ -169,7 +169,6 @@ impl ArrivalGroupAccumulator {
         // Variation between previous group and current.
         let arrival_delta = self.arrival_delta();
         let send_delta = self.send_delta();
-        let last_remote_recv_time = self.current_group.remote_recv_time();
 
         let current_group = mem::take(&mut self.current_group);
         self.previous_group = Some(current_group);
@@ -179,7 +178,7 @@ impl ArrivalGroupAccumulator {
         Some(InterGroupDelayDelta {
             send_delta: send_delta?,
             arrival_delta: arrival_delta?,
-            last_remote_recv_time,
+            observation_time: packet.remote_recv_time,
         })
     }
 
@@ -204,8 +203,8 @@ pub struct InterGroupDelayDelta {
     pub send_delta: TimeDelta,
     /// The delta between the remote arrival times of the two groups.
     pub arrival_delta: TimeDelta,
-    /// The reported receive time for the last packet in the first arrival group.
-    pub last_remote_recv_time: Instant,
+    /// The reported receive time of the packet that opened the next group.
+    pub observation_time: Instant,
 }
 
 #[cfg(test)]

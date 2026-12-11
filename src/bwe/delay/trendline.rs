@@ -102,9 +102,9 @@ impl TrendlineEstimator {
     }
 
     fn do_add_to_history(&mut self, variation: InterGroupDelayDelta, now: Instant) {
-        let last_remote_recv_time = Timestamp::from(variation.last_remote_recv_time);
+        let observation_time = Timestamp::from(variation.observation_time);
 
-        let zero_time = *self.zero_time.get_or_insert(last_remote_recv_time);
+        let zero_time = *self.zero_time.get_or_insert(observation_time);
 
         let delay_delta = variation.arrival_delta.as_secs_f64() * 1000.0
             - variation.send_delta.as_secs_f64() * 1000.0;
@@ -115,7 +115,7 @@ impl TrendlineEstimator {
         self.smoothed_delay =
             self.smoothed_delay * SMOOTHING_COEF + (1.0 - SMOOTHING_COEF) * self.accumulated_delay;
 
-        let remote_recv_time = last_remote_recv_time - zero_time;
+        let remote_recv_time = observation_time - zero_time;
         let timing = Timing {
             at: now,
             remote_recv_time_ms: remote_recv_time.as_secs_f64() * 1000.0,
@@ -232,15 +232,18 @@ impl TrendlineEstimator {
     }
 
     fn update_threshold(&mut self, modified_trend: f64, now: Instant) {
-        if self.last_threshold_update.is_none() {
-            self.last_threshold_update = Some(now);
-        }
+        let last = self.last_threshold_update.unwrap_or(now);
+        let Some(elapsed) = now.checked_duration_since(last) else {
+            // Feedback from a later report may contain an earlier receive time.
+            // Keep the adaptation clock from charging that interval again.
+            return;
+        };
+        self.last_threshold_update = Some(now);
         let abs_modified_trend = modified_trend.abs();
 
         if abs_modified_trend > self.delay_threshold + MAX_ADOPT_OFFSET_MS {
             // Avoid adapting the threshold to big latency spikes, caused e.g.,
             // by a sudden capacity drop.
-            self.last_threshold_update = Some(now);
             return;
         }
 
@@ -249,15 +252,8 @@ impl TrendlineEstimator {
         } else {
             K_UP
         };
-        let time_delta = now
-            .saturating_duration_since(
-                self.last_threshold_update
-                    .expect("last_threshold_update must have been set"),
-            )
-            .as_millis() as f64;
-        self.delay_threshold +=
-            k * (abs_modified_trend - self.delay_threshold) * time_delta.min(100.0);
-        self.last_threshold_update = Some(now);
+        let time_delta_ms = elapsed.as_millis().min(100) as f64;
+        self.delay_threshold += k * (abs_modified_trend - self.delay_threshold) * time_delta_ms;
         self.delay_threshold = self.delay_threshold.clamp(6.0, 600.0);
 
         trace!(
@@ -293,6 +289,44 @@ struct Overuse {
 mod test {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn late_feedback_does_not_rewind_threshold_clock() {
+        use crate::bwe_::AckedPacket;
+        use crate::bwe_::delay::arrival_group::ArrivalGroupAccumulator;
+        use crate::rtp_::DataSize;
+
+        let start = Instant::now();
+        let mut groups = ArrivalGroupAccumulator::default();
+        let mut detector = TrendlineEstimator::new(20);
+        let warm = (0..40).map(|index| (6 * index, 6 * index + 20));
+        let compressed = [
+            (300, 320),
+            (306, 330),
+            (312, 340),
+            (330, 341),
+            (318, 339),
+            (338, 354),
+        ];
+        let mut saw_late_observation = false;
+        for (seq, (sent, received)) in warm.chain(compressed).enumerate() {
+            let packet = AckedPacket {
+                seq_no: (seq as u64).into(),
+                size: DataSize::ZERO,
+                local_send_time: start + Duration::from_millis(sent),
+                remote_recv_time: start + Duration::from_millis(received),
+                local_recv_time: start + Duration::from_millis(400 + seq as u64),
+            };
+            if let Some(variation) = groups.accumulate_packet(&packet) {
+                let previous = detector.last_threshold_update;
+                saw_late_observation |=
+                    previous.is_some_and(|last| variation.observation_time < last);
+                detector.add_delay_observation(variation, variation.observation_time);
+                assert!(detector.last_threshold_update >= previous);
+            }
+        }
+        assert!(saw_late_observation);
+    }
 
     #[test]
     fn test_window_size_limit() {
@@ -393,12 +427,12 @@ mod test {
     fn delay_variation(
         recv_delta: Duration,
         send_delta: Duration,
-        last_remote_recv_time: Instant,
+        observation_time: Instant,
     ) -> InterGroupDelayDelta {
         InterGroupDelayDelta {
             send_delta: send_delta.into(),
             arrival_delta: recv_delta.into(),
-            last_remote_recv_time,
+            observation_time,
         }
     }
 
