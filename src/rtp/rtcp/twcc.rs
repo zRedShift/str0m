@@ -9,6 +9,11 @@ use super::{RtcpType, Ssrc, TransportType};
 
 use crate::rtp_::{Mid, Pt, TwccClusterId, TwccSeq};
 
+// A run length has 13 bits. Bit 13 belongs to the status symbol.
+const MAX_RUN_LENGTH: u16 = 0x1fff;
+// Keep the leading gap within half of the 16-bit sequence space, as in WebRTC.
+const MAX_LEADING_LOSS: u64 = 0x7ffe;
+
 const REFERENCE_TIME_MODULUS: u32 = 1 << 24;
 const REFERENCE_TIME_MASK: u32 = REFERENCE_TIME_MODULUS - 1;
 const REFERENCE_TIME_TICK_MS: u64 = 64;
@@ -244,6 +249,10 @@ pub struct TwccRecvRegister {
     /// Index into queue from where we start reporting on next build_report().
     report_from: usize,
 
+    /// Next sequence to describe, including losses between receipt batches.
+    /// This also advances when a small report fits only missing statuses.
+    next_report_seq: Option<u64>,
+
     /// Interims built in this for every build_report.
     interims: VecDeque<ChunkInterim>,
 
@@ -275,6 +284,7 @@ impl TwccRecvRegister {
             keep_reported,
             queue: VecDeque::new(),
             report_from: 0,
+            next_report_seq: None,
             interims: VecDeque::new(),
             time_start: None,
             generated_reports: 0,
@@ -290,6 +300,11 @@ impl TwccRecvRegister {
     }
 
     pub fn update_seq(&mut self, seq: TwccSeq, time: Instant) {
+        // Before the first wrap, extending a reordered previous-epoch u16
+        // yields a negative index encoded in the top half-cycle of u64.
+        if *seq > u64::MAX - (1 << 15) {
+            return;
+        }
         self.receive_window.record_seq(seq);
 
         match self.queue.binary_search_by_key(&seq, |r| r.seq) {
@@ -317,6 +332,9 @@ impl TwccRecvRegister {
     }
 
     pub fn build_report(&mut self, max_byte_size: usize) -> Option<Twcc> {
+        if max_byte_size < 20 {
+            return None;
+        }
         if max_byte_size > 10_000 {
             warn!("Refuse to build too large Twcc report");
             return None;
@@ -331,7 +349,13 @@ impl TwccRecvRegister {
             self.time_start = Some(first.time);
         }
 
-        let (base_seq, first_time) = (first.seq, first.time);
+        // Resend from an earlier receipt on reordering. For a forward gap,
+        // only the sequence base moves back. Time starts at a real receipt.
+        let base_seq = self
+            .next_report_seq
+            .unwrap_or(*first.seq)
+            .clamp(first.seq.saturating_sub(MAX_LEADING_LOSS), *first.seq);
+        let first_time = first.time;
         let time_start = self.time_start.expect("a start time");
 
         // The difference between our Twcc reference time and the first ever report start time.
@@ -345,7 +369,7 @@ impl TwccRecvRegister {
             sender_ssrc: 0.into(),
             ssrc: 0.into(),
             feedback_count: self.generated_reports as u8,
-            base_seq: *base_seq as u16,
+            base_seq: base_seq as u16,
             reference_time,
             status_count: 0,
             chunks: VecDeque::new(),
@@ -365,7 +389,7 @@ impl TwccRecvRegister {
         build_interims(
             &self.queue,
             self.report_from,
-            base_seq,
+            base_seq.into(),
             base_time,
             &mut self.interims,
         );
@@ -417,7 +441,9 @@ impl TwccRecvRegister {
             let mut todo = max;
 
             loop {
-                if bytes_left < MIN_RUN_SIZE {
+                // Both vector formats already reserved room for every delta.
+                // A run alone needs a budget check after each appended status.
+                if !chunk.must_be_full() && bytes_left < MIN_RUN_SIZE {
                     break;
                 }
 
@@ -473,6 +499,8 @@ impl TwccRecvRegister {
         }
 
         self.generated_reports += 1;
+        let next = base_seq + u64::from(twcc.status_count);
+        self.next_report_seq = self.next_report_seq.max(Some(next));
 
         // clean up
         if self.report_from > self.keep_reported {
@@ -524,27 +552,19 @@ fn build_interims(
     interims.clear();
     let report_from = queue.iter().skip(report_from);
 
-    let mut prev = (base_seq, base_time);
+    let mut expected = *base_seq;
+    let mut prev_time = base_time;
 
     for r in report_from {
-        let diff_seq = *r.seq - *prev.0;
-
-        if diff_seq > 1 {
-            let mut todo = diff_seq - 1;
-            while todo > 0 {
-                // max 2^13 run length in each missing chunk
-                let n = todo.min(8192);
-                interims.push_back(ChunkInterim::Missing(n as u16));
-                todo -= n;
-            }
+        if *r.seq - *base_seq >= u64::from(u16::MAX) {
+            break;
         }
-
-        let diff_time = if r.time < prev.1 {
+        let diff_time = if r.time < prev_time {
             // negative
-            let dur = prev.1 - r.time;
+            let dur = prev_time - r.time;
             -(dur.as_micros() as i64)
         } else {
-            let dur = r.time - prev.1;
+            let dur = r.time - prev_time;
             dur.as_micros() as i64
         };
 
@@ -562,6 +582,13 @@ fn build_interims(
             (PacketStatus::ReceivedSmallDelta, t as i16)
         };
 
+        let mut missing = *r.seq - expected;
+        while missing > 0 {
+            let n = missing.min(u64::from(MAX_RUN_LENGTH));
+            interims.push_back(ChunkInterim::Missing(n as u16));
+            missing -= n;
+        }
+        expected = *r.seq + 1;
         interims.push_back(ChunkInterim::Received(status, time));
 
         // The next delta is relative to the time this delta REPORTS, not the
@@ -570,17 +597,17 @@ fn build_interims(
         // accumulate across the report.
         let reported = Duration::from_micros(250 * time.unsigned_abs() as u64);
         let reported_time = if time < 0 {
-            prev.1.checked_sub(reported).unwrap_or(prev.1)
+            prev_time.checked_sub(reported).unwrap_or(prev_time)
         } else {
-            prev.1 + reported
+            prev_time + reported
         };
-        prev = (r.seq, reported_time);
+        prev_time = reported_time;
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 enum ChunkInterim {
-    Missing(u16), // max 2^13 (one run length)
+    Missing(u16), // one run length
     Received(PacketStatus, i16),
 }
 
@@ -752,7 +779,7 @@ impl PacketChunk {
 
     fn free(&self) -> u16 {
         match self {
-            PacketChunk::Run(_, n) => 8192 - *n,
+            PacketChunk::Run(_, n) => MAX_RUN_LENGTH - *n,
             PacketChunk::VectorSingle(_, filled) => 14 - *filled,
             PacketChunk::VectorDouble(_, filled) => 7 - *filled,
         }
@@ -772,7 +799,7 @@ impl PacketChunk {
             PacketChunk::Run(s, n) => {
                 let mut x = 0_u16;
                 x |= (*s as u16) << 13;
-                assert!(*n <= 8192);
+                assert!(*n <= MAX_RUN_LENGTH);
                 x |= n;
                 x
             }
@@ -1638,6 +1665,163 @@ mod test {
     use PacketChunk::*;
     use PacketStatus::*;
 
+    fn wire_report(reg: &mut TwccRecvRegister, mtu: usize) -> Twcc {
+        let report = reg.build_report(mtu).unwrap();
+        let mut buf = vec![0_u8; mtu];
+        let n = report.write_to(&mut buf);
+        let parsed: Twcc = (&buf[4..n]).try_into().unwrap();
+        assert_eq!(parsed, report);
+        parsed
+    }
+
+    #[test]
+    fn cross_report_gap_reaches_sender_and_late_receipt_repairs_only_itself() {
+        let now = Instant::now();
+        let mut rx = TwccRecvRegister::new(8);
+        let mut tx = TwccSendRegister::new(8);
+        for seq in 40u64..=44 {
+            tx.register_seq(TwccPacketId::new(seq), now, 100);
+        }
+        let mut delivered = |rx: &mut TwccRecvRegister, seq: u64, ms| {
+            let at = now + Duration::from_millis(ms);
+            rx.update_seq(seq.into(), at);
+            tx.apply_report(wire_report(rx, 1000), at)
+                .unwrap()
+                .map(|r| (*r.seq(), r.remote_recv_time().is_some()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(delivered(&mut rx, 40, 0), [(40, true)]);
+        assert!(rx.build_report(1000).is_none());
+        assert_eq!(
+            delivered(&mut rx, 43, 60),
+            [(41, false), (42, false), (43, true)]
+        );
+        assert_eq!(delivered(&mut rx, 42, 70), [(42, true)]);
+        assert_eq!(delivered(&mut rx, 44, 100), [(44, true)]);
+    }
+
+    #[test]
+    fn cross_report_wrap_idle_and_fresh_register() {
+        let now = Instant::now();
+        let mut rx = TwccRecvRegister::new(0);
+        rx.update_seq(65534.into(), now);
+        assert_eq!(wire_report(&mut rx, 1000).status_count, 1);
+        let later = now + Duration::from_secs(9);
+        rx.update_seq(65537.into(), later);
+        let report = wire_report(&mut rx, 1000);
+        assert_eq!(report.base_seq, 65535);
+        let status: Vec<_> = report
+            .into_iter(now, 65537.into())
+            .map(|(seq, _, at)| (*seq, at))
+            .collect();
+        assert_eq!(status, [(65535, None), (65536, None), (65537, Some(later))]);
+        let mut fresh = TwccRecvRegister::new(8);
+        fresh.update_seq(21111.into(), later);
+        let report = wire_report(&mut fresh, 1000);
+        assert_eq!((report.base_seq, report.status_count), (21111, 1));
+    }
+
+    #[test]
+    fn cross_report_large_gap_has_bounded_wire_runs_and_progress() {
+        for (last, first) in [(8193u64, 1u64), (40000, 40000 - 0x7ffe)] {
+            let now = Instant::now();
+            let mut rx = TwccRecvRegister::new(8);
+            rx.update_seq(0.into(), now);
+            wire_report(&mut rx, 28);
+            rx.update_seq(last.into(), now + Duration::from_millis(50));
+            let mut expected = first;
+            for _ in 0..8 {
+                let report = wire_report(&mut rx, 28);
+                assert_eq!(u64::from(report.base_seq), expected);
+                for (seq, _, at) in report.into_iter(now, last.into()) {
+                    assert_eq!(*seq, expected);
+                    assert_eq!(at.is_some(), expected == last);
+                    expected += 1;
+                }
+                if !rx.has_unreported() {
+                    break;
+                }
+            }
+            assert_eq!(expected, last + 1);
+            assert!(!rx.has_unreported());
+        }
+    }
+
+    #[test]
+    fn cross_report_late_front_then_new_gap() {
+        let now = Instant::now();
+        let mut rx = TwccRecvRegister::new(8);
+        let mut tx = TwccSendRegister::new(8);
+        for seq in 40u64..=45 {
+            tx.register_seq(TwccPacketId::new(seq), now, 100);
+        }
+        let mut feed = |seq: u64, ms| {
+            let at = now + Duration::from_millis(ms);
+            rx.update_seq(seq.into(), at);
+            let report = wire_report(&mut rx, 1000);
+            let wire = report
+                .clone()
+                .into_iter(now, seq.into())
+                .map(|(id, _, at)| (*id, at.is_some()))
+                .collect::<Vec<_>>();
+            let estimates = tx
+                .apply_report(report, at)
+                .unwrap()
+                .map(|r| (*r.seq(), r.remote_recv_time().is_some()))
+                .collect::<Vec<_>>();
+            (wire, estimates)
+        };
+        assert_eq!(feed(40, 0).0, [(40, true)]);
+        let first = vec![(41, false), (42, false), (43, true)];
+        assert_eq!(feed(43, 50), (first.clone(), first));
+        assert_eq!(
+            feed(41, 55),
+            (vec![(41, true), (42, false), (43, true)], vec![(41, true)])
+        );
+        let next = vec![(44, false), (45, true)];
+        assert_eq!(feed(45, 100), (next.clone(), next));
+    }
+
+    #[test]
+    fn cross_report_vector_at_exact_budget_preserves_next_receipt() {
+        let now = Instant::now();
+        let mut rx = TwccRecvRegister::new(8);
+        rx.update_seq(0.into(), now);
+        wire_report(&mut rx, 41);
+        for seq in (16u64..=28).chain([30]) {
+            rx.update_seq(seq.into(), now + Duration::from_millis(seq));
+        }
+        let partial = wire_report(&mut rx, 41);
+        assert_eq!((partial.base_seq, partial.status_count), (1, 29));
+        let tail = wire_report(&mut rx, 41);
+        assert_eq!((tail.base_seq, tail.status_count), (30, 1));
+        assert!(!rx.has_unreported());
+    }
+
+    #[test]
+    fn cross_report_first_epoch_rejects_negative_extension() {
+        let mut rx = TwccRecvRegister::new(8);
+        let feed = |rx: &mut TwccRecvRegister, seq| {
+            let ext = extend_u16(rx.max_seq().map(|v| *v), seq);
+            rx.update_seq(ext.into(), Instant::now());
+        };
+        feed(&mut rx, 0);
+        feed(&mut rx, 65535);
+        assert_eq!(rx.max_seq(), Some(0.into()));
+        feed(&mut rx, 1);
+        let report = wire_report(&mut rx, 1024);
+        assert_eq!((report.base_seq, report.status_count), (0, 2));
+        assert_eq!(rx.loss(), Some(0.0));
+
+        let mut rx = TwccRecvRegister::new(8);
+        feed(&mut rx, 65534);
+        wire_report(&mut rx, 1024);
+        feed(&mut rx, 1);
+        let report = wire_report(&mut rx, 1024);
+        assert_eq!(rx.max_seq(), Some(65537.into()));
+        assert_eq!((report.base_seq, report.status_count), (65535, 3));
+    }
+
     #[test]
     fn large_delta_run_consumes_two_bytes_per_status_before_next_chunk() {
         // One small, eight 70 ms deltas, then one 1 ms delta. The final
@@ -1956,7 +2140,7 @@ mod test {
     }
 
     #[test]
-    fn run_max_is_8192() {
+    fn large_missing_range_spans_chunks() {
         let mut reg = TwccRecvRegister::new(100);
 
         let now = Instant::now();

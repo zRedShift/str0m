@@ -3466,8 +3466,12 @@ mod tests {
             // warmed estimator. The guard must see a mixed old record before filtering.
             session.route_first_twcc = session.egress_first_twcc;
             let current = send(&mut session, cut);
-            if mixed {
-                receiver.update_seq(retired, cut + Duration::from_millis(20));
+            receiver.update_seq(retired, cut + Duration::from_millis(20));
+            if !mixed {
+                // Drop the old feedback instead of creating a missing
+                // sequence in the new nomination's report.
+                let withheld = receiver.build_report(80).unwrap();
+                assert_eq!((withheld.base_seq, withheld.status_count), (*retired as u16, 1));
             }
             receiver.update_seq(current, cut + Duration::from_millis(21));
             let feedback = cut + Duration::from_millis(140);
@@ -4723,6 +4727,7 @@ mod tests {
         DualPastTail,
         DualQuietTemplate,
         DualSent,
+        MissingPrimary,
         WrongPtAtAdmission,
         WrongPtAtTerminal,
         NewerUnrelatedPt,
@@ -4742,6 +4747,11 @@ mod tests {
         for case in [DualClean, DualQueued, DualQueuedAfter, DualSent, DualPastTail, DualQuietTemplate] {
             recovery_confirmation_case(case, true);
         }
+    }
+
+    #[test]
+    fn missing_primary_between_reports_revokes_pending_recovery() {
+        recovery_confirmation_case(RecoveryConfirmationCase::MissingPrimary, true);
     }
 
     #[test]
@@ -5068,6 +5078,13 @@ mod tests {
                 _ => 100,
             });
         recovery_rtcp(&mut session, measured_at, &[&report(&mut receiver)]);
+        if case != MissingPrimary {
+            // Withhold feedback for the cached primary, not the packet.
+            // An actual gap must veto recovery on the next primary report.
+            receiver.update_seq(outstanding_seq.into(), outstanding_at + Duration::from_millis(10));
+            let withheld = report(&mut receiver);
+            assert_eq!((withheld.base_seq, withheld.status_count), (outstanding_seq as u16, 1));
+        }
         assert!(camera_poll(&session, measured_at).is_none(), "{case:?}");
         assert_eq!(effective(&session), before, "{case:?}");
         if case == OffRoutePartial {
@@ -5248,6 +5265,10 @@ mod tests {
             _ => recovery_rtcp(&mut session, confirmed_at, &[&selected]),
         }
         assert!(pending(&session).is_none(), "{case:?}");
+        if case == MissingPrimary {
+            assert_eq!(session.egress_loss_reported_at, Some(confirmed_at));
+            assert!(camera_poll(&session, confirmed_at).is_none());
+        }
         match case {
             Clean | NearDeadline | NewerUnrelatedPt | DualClean | DualPastTail | DualQuietTemplate => {
                 let proof = camera_poll(&session, confirmed_at)
