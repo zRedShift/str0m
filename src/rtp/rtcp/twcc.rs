@@ -1231,7 +1231,7 @@ impl TwccSendRegister {
     /// Apply a TWCC RTCP report.
     ///
     /// Returns iterator over [`TwccSendRecord`]s included in the given [`Twcc`]
-    /// except for ones that was already acked and returned before.
+    /// that carry a first status or turn a previously missing packet into a receipt.
     pub fn apply_report(
         &mut self,
         twcc: Twcc,
@@ -1319,25 +1319,16 @@ impl TwccSendRegister {
                 }
                 r.egress_report = Some((now, remote_recv_time.is_some()));
             }
-            let apply_report_counter = if let Some(rr) = r.recv_report {
-                // This packed was already acked and handled before so carry
-                // over previous apply_report_counter, so it won't be included
-                // in the current apply_report() call result.
-                rr.remote_recv_time
-                    .map(|_| rr.apply_report_counter)
-                    .unwrap_or_else(|| apply_report_counter)
-            } else {
-                apply_report_counter
-            };
+            // An overlapping report can repeat losses as well as receipts.
+            // Only a late delivery changes a known status. Keep the raw
+            // nominated feedback above independent of estimator deduplication.
+            if let Some(prior) = r.recv_report
+                && (prior.remote_recv_time.is_some() || remote_recv_time.is_none())
+            {
+                return true;
+            }
 
-            // Carry over provenance along with the first received timestamp.
-            let first_ack_was_nominated = match r.recv_report {
-                Some(previous) if previous.remote_recv_time.is_some() => {
-                    previous.first_ack_was_nominated
-                }
-                _ => observe_route && remote_recv_time.is_some(),
-            };
-            let remote_recv_time = r.remote_recv_time().or(remote_recv_time);
+            let first_ack_was_nominated = observe_route && remote_recv_time.is_some();
             let recv_report = TwccRecvReport {
                 local_recv_time: now,
                 remote_recv_time,
@@ -2420,6 +2411,53 @@ mod test {
             .into(),
             delta: (0..status_count).map(|_| Delta::Small(10)).collect(),
         }
+    }
+
+    #[test]
+    fn only_first_status_and_new_delivery_update_the_estimator() {
+        let now = Instant::now();
+        let mut tx = TwccSendRegister::new(8);
+        for seq in 41u64..=43 {
+            tx.register_seq(TwccPacketId::new(seq), now, 120);
+        }
+        let mut original = received(41, 3);
+        original.chunks = [Run(NotReceived, 2), Run(ReceivedSmallDelta, 1)].into();
+        original.delta = [Small(0)].into();
+        let mut late = original.clone();
+        late.chunks = [
+            Run(ReceivedSmallDelta, 1),
+            Run(NotReceived, 1),
+            Run(ReceivedSmallDelta, 1),
+        ]
+        .into();
+        late.delta = [Small(0), Small(0)].into();
+        let mut apply = |report: Twcc, route, ms| {
+            let mut nominations = Vec::new();
+            let fresh = tx
+                .apply_report_on_route(
+                    report,
+                    now + Duration::from_millis(ms),
+                    route,
+                    |record, ack| nominations.push((*record.seq(), ack.is_some())),
+                )
+                .unwrap()
+                .map(|r| (*r.seq(), r.remote_recv_time().is_some()))
+                .collect::<Vec<_>>();
+            (fresh, nominations)
+        };
+        let first = vec![(41, false), (42, false), (43, true)];
+        assert_eq!(apply(original.clone(), false, 1), (first.clone(), vec![]));
+        // Generic observation must not consume the nomination's first evidence.
+        assert_eq!(apply(original.clone(), true, 2), (vec![], first));
+        assert_eq!(
+            apply(late, true, 3),
+            (vec![(41, true)], vec![(41, true), (43, true)])
+        );
+        assert_eq!(apply(original, true, 4), (vec![], vec![(43, true)]));
+        assert_eq!(
+            tx.recent_egress_loss(41.into(), now, now + Duration::from_millis(4)),
+            Some(1.0 / 3.0)
+        );
     }
 
     #[test]
