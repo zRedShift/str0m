@@ -959,7 +959,7 @@ impl<'a> TryFrom<&'a [u8]> for Twcc {
                 PacketChunk::Run(PacketStatus::ReceivedLargeOrNegativeDelta, n) => {
                     let n = *n as usize;
                     twcc.delta.extend(read_delta_large(buf, n)?);
-                    buf = &buf[n..];
+                    buf = &buf[2 * n..];
                 }
                 PacketChunk::VectorSingle(v, _) => {
                     let n = v.count_ones() as usize;
@@ -1646,6 +1646,38 @@ mod test {
     use Delta::*;
     use PacketChunk::*;
     use PacketStatus::*;
+
+    #[test]
+    fn large_delta_run_consumes_two_bytes_per_status_before_next_chunk() {
+        // One small, eight 70 ms deltas, then one 1 ms delta. The final
+        // byte is distinct from the high byte of every two-byte delta.
+        let report = Twcc {
+            sender_ssrc: 17.into(),
+            ssrc: 22.into(),
+            base_seq: 10,
+            status_count: 10,
+            reference_time: 0,
+            feedback_count: 1,
+            chunks: [
+                Run(ReceivedSmallDelta, 1),
+                Run(ReceivedLargeOrNegativeDelta, 8),
+                Run(ReceivedSmallDelta, 1),
+            ]
+            .into(),
+            delta: std::iter::once(Small(4))
+                .chain(std::iter::repeat_n(Large(280), 8))
+                .chain(std::iter::once(Small(4)))
+                .collect(),
+        };
+        let mut buf = [0; 64];
+        let n = report.write_to(&mut buf);
+        let parsed: Twcc = (&buf[4..n]).try_into().unwrap();
+        assert_eq!(parsed.delta, report.delta);
+        let now = Instant::now();
+        let last = parsed.into_iter(now, 19.into()).last().unwrap();
+        assert_eq!(last.2, Some(now + Duration::from_millis(562)));
+        assert!(Twcc::try_from(&buf[4..n - 1]).is_err());
+    }
 
     #[test]
     fn register_write_parse_small_delta() {
