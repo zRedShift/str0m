@@ -1495,6 +1495,16 @@ impl Rtc {
         self.ice.add_remote_candidate(c);
     }
 
+    /// Whether ICE already has a pair for an equivalent remote candidate.
+    ///
+    /// A matching remote address alone does not imply a pair. In particular,
+    /// the local and remote TCP roles must have been compatible.
+    pub fn has_equivalent_remote_pair(&self, candidate: &Candidate) -> bool {
+        self.ice
+            .find_pair_for_equivalent_remote_candidate(candidate)
+            .is_some()
+    }
+
     /// Checks if we are connected.
     ///
     /// This tests if we have ICE connection, DTLS and the SRTP crypto derived contexts are up.

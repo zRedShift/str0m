@@ -35,6 +35,15 @@ impl SdpOffer {
         self.0.to_string()
     }
 
+    /// ICE username fragment for the transport that would accept this offer.
+    ///
+    /// Use the same BUNDLE tag and session defaults as negotiation when
+    /// matching signaled candidates to an ICE generation.
+    pub fn effective_ice_ufrag(&self) -> Result<Option<String>, SdpError> {
+        self.0.assert_consistency()?;
+        Ok(self.0.ice_creds().map(|c| c.ufrag))
+    }
+
     /// RTP sections usable for offer-side capability selection, in wire order.
     ///
     /// Port zero stays disabled unless the offer explicitly marks a bundled

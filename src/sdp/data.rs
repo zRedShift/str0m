@@ -1952,8 +1952,11 @@ mod test {
     #[test]
     fn media_transport_ice_ufrag_overrides_session_default() {
         for mask in 0..16 {
-            let creds = sdp_with_transport_overrides(mask).ice_creds().unwrap();
+            let sdp = sdp_with_transport_overrides(mask);
+            let creds = sdp.ice_creds().unwrap();
             assert_eq!(creds.ufrag, if mask & 4 != 0 { "media" } else { "session" });
+            let offer = super::super::SdpOffer(sdp);
+            assert_eq!(offer.effective_ice_ufrag().unwrap(), Some(creds.ufrag));
         }
     }
 
@@ -2079,6 +2082,11 @@ mod test {
         let creds = sdp.ice_creds().unwrap();
         assert_eq!(creds.ufrag, "session");
         assert_eq!(creds.pass, "session-password-12345678");
+        let offer = super::super::SdpOffer(sdp);
+        assert_eq!(
+            offer.effective_ice_ufrag().unwrap().as_deref(),
+            Some("session")
+        );
     }
 
     #[test]
