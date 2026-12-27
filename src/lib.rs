@@ -948,6 +948,7 @@ pub struct Rtc {
     last_now: Instant,
     peer_bytes_rx: u64,
     peer_bytes_tx: u64,
+    mid_counter: u64,
     change_counter: usize,
     sdp_warned_app_reenable: bool,
     last_timeout_reason: Reason,
@@ -1348,6 +1349,7 @@ impl Rtc {
             last_now: start,
             peer_bytes_rx: 0,
             peer_bytes_tx: 0,
+            mid_counter: Mid::random_counter_start(),
             change_counter: 0,
             sdp_warned_app_reenable: false,
             last_timeout_reason: Reason::NotHappening,
@@ -1572,14 +1574,17 @@ impl Rtc {
 
         // Disjoint borrows let the writer arm readiness within each mutation.
         let Rtc {
-            session, readiness, ..
+            session,
+            readiness,
+            last_now,
+            ..
         } = self;
 
         // This does not catch potential RIDs required to send simulcast, but
         // it's a good start. An error might arise later on RID mismatch.
         session.media_by_mid(mid)?;
 
-        Some(Writer::new(session, readiness, mid))
+        Some(Writer::new(session, readiness, mid, *last_now))
     }
 
     /// Currently configured media.
@@ -1636,10 +1641,10 @@ impl Rtc {
         Ok(())
     }
 
-    /// Creates a new Mid that is not in the session already.
-    pub(crate) fn new_mid(&self) -> Mid {
+    /// Creates a new MID, including across pending offers.
+    pub(crate) fn new_mid(&mut self) -> Mid {
         loop {
-            let mid = Mid::new();
+            let mid = Mid::next(&mut self.mid_counter);
             if !self.session.has_mid(mid) {
                 break mid;
             }

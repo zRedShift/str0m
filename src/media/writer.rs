@@ -26,8 +26,10 @@ pub struct Writer<'a> {
     session: &'a mut Session,
     readiness: &'a mut Readiness,
     mid: Mid,
+    now: Instant,
     rid: Option<Rid>,
     start_of_talkspurt: Option<bool>,
+    immediate_fifo: bool,
     tele_event: Option<TelephoneEvent>,
     ext_vals: ExtensionValues,
 }
@@ -39,13 +41,20 @@ impl<'a> Writer<'a> {
     ///
     /// Mutations arm readiness within the method so read-only access leaves it
     /// intact and no persistent drop guard extends the caller's borrow.
-    pub(crate) fn new(session: &'a mut Session, readiness: &'a mut Readiness, mid: Mid) -> Self {
+    pub(crate) fn new(
+        session: &'a mut Session,
+        readiness: &'a mut Readiness,
+        mid: Mid,
+        now: Instant,
+    ) -> Self {
         Writer {
             session,
             readiness,
             mid,
+            now,
             rid: None,
             start_of_talkspurt: None,
+            immediate_fifo: false,
             tele_event: None,
             ext_vals: ExtensionValues::default(),
         }
@@ -123,6 +132,17 @@ impl<'a> Writer<'a> {
     /// Set absolute capture time for this frame.
     pub fn abs_capture_time(mut self, capture_time: AbsCaptureTime) -> Self {
         self.ext_vals.abs_capture_time = Some(capture_time);
+        self
+    }
+
+    /// Make the next regular frame due at the current RTC time.
+    ///
+    /// Call order is preserved among immediate frames, even when their
+    /// media wallclock values arrive out of order. The media wallclock
+    /// remains the RTP-to-RTCP clock reference. Scheduled telephone
+    /// events retain their own deadlines.
+    pub fn immediate_fifo(mut self) -> Self {
+        self.immediate_fifo = true;
         self
     }
 
@@ -241,7 +261,7 @@ impl<'a> Writer<'a> {
                 rid: self.rid,
                 wallclock,
                 rtp_time,
-                not_before: None,
+                not_before: self.immediate_fifo.then_some(self.now),
                 data,
                 start_of_talk_spurt: self.start_of_talkspurt.unwrap_or(false),
                 ext_vals: self.ext_vals.clone(),

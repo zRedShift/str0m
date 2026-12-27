@@ -72,6 +72,7 @@ pub(crate) struct BweConfig {
 pub(crate) struct RtcpReportIntervals {
     pub(crate) audio: Duration,
     pub(crate) video: Duration,
+    pub(crate) valid_startup_sender_reports: bool,
 }
 
 impl RtcpReportIntervals {
@@ -519,6 +520,23 @@ impl RtcConfig {
     /// Returns the interval between RTCP sender/receiver reports for video streams.
     pub fn rtcp_report_interval_video(&self) -> Duration {
         self.intervals.video
+    }
+
+    /// Enables the experimental valid sender-report startup cadence.
+    ///
+    /// When enabled, outgoing streams wait until regular RTP has been polled
+    /// and an RTP/wallclock mapping is available before emitting an SR. Audio
+    /// sends its first two valid SRs promptly (separated by at least 1.2s),
+    /// then returns to the configured regular report interval. Receiver reports
+    /// retain their configured intervals. Defaults to false.
+    pub fn set_valid_startup_sender_reports(mut self, enabled: bool) -> Self {
+        self.intervals.valid_startup_sender_reports = enabled;
+        self
+    }
+
+    /// Whether the experimental valid sender-report startup cadence is enabled.
+    pub fn valid_startup_sender_reports(&self) -> bool {
+        self.intervals.valid_startup_sender_reports
     }
 
     /// Enables estimation of available bandwidth (BWE).
@@ -987,6 +1005,7 @@ impl Default for RtcConfig {
             intervals: RtcpReportIntervals {
                 audio: Duration::from_secs(5),
                 video: Duration::from_secs(1),
+                valid_startup_sender_reports: false,
             },
             bwe_config: None,
             bwe_smoothing: true,

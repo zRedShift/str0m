@@ -11,6 +11,7 @@ use common::{extract_sctp_init, remove_sctp_init, replace_sctp_init};
 use str0m::Rtc;
 use str0m::change::SdpAnswer;
 use str0m::change::SdpOffer;
+use str0m::change::SdpPendingOffer;
 use str0m::format::Codec;
 use str0m::format::CodecSpec;
 use str0m::format::FormatParams;
@@ -1615,6 +1616,238 @@ fn snap_sdp_renegotiation_reverse_direction_changed_sctp_init_rejected() -> Resu
     Ok(())
 }
 
+fn mid_pair() -> (Rtc, Rtc) {
+    init_crypto_default();
+    let now = Instant::now();
+    fastrand::seed(MID_SEED);
+    let l = Rtc::new(now);
+    fastrand::seed(MID_SEED);
+    let r = Rtc::new(now);
+    (l, r)
+}
+
+fn offer_mids(sdp: &str) -> Vec<String> {
+    sdp.lines()
+        .filter_map(|line| line.strip_prefix("a=mid:"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn negotiate_unique_mids(
+    l: &mut Rtc,
+    r: &mut Rtc,
+    offer: SdpOffer,
+    pending: SdpPendingOffer,
+) -> Vec<String> {
+    let mids = offer_mids(&offer.to_sdp_string());
+    let answer = r.sdp_api().accept_offer(offer).unwrap();
+    assert_eq!(offer_mids(&answer.to_sdp_string()), mids);
+    let result = l.sdp_api().accept_answer(pending, answer);
+    assert!(
+        mids.iter()
+            .enumerate()
+            .all(|(i, mid)| !mids[..i].contains(mid)),
+        "duplicate MIDs: {mids:?}"
+    );
+    result.unwrap();
+    mids
+}
+
+// Reset the RNG before each allocation to repeat its first candidate.
+const MID_SEED: u64 = 42;
+
+#[test]
+pub fn pending_audio_and_application_have_distinct_mids() {
+    let (mut l, mut r) = mid_pair();
+    let mut change = l.sdp_api();
+    fastrand::seed(MID_SEED);
+    change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    fastrand::seed(MID_SEED);
+    change.add_channel("control".into());
+    let (offer, pending) = change.apply().unwrap();
+    assert_eq!(
+        negotiate_unique_mids(&mut l, &mut r, offer, pending).len(),
+        2
+    );
+}
+
+#[test]
+pub fn pending_application_and_audio_have_distinct_mids() {
+    let (mut l, mut r) = mid_pair();
+    let mut change = l.sdp_api();
+    fastrand::seed(MID_SEED);
+    change.add_channel("control".into());
+    fastrand::seed(MID_SEED);
+    change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    assert_eq!(
+        negotiate_unique_mids(&mut l, &mut r, offer, pending).len(),
+        2
+    );
+}
+
+#[test]
+pub fn pending_audio_and_video_have_distinct_mids() {
+    let (mut l, mut r) = mid_pair();
+    let mut change = l.sdp_api();
+    fastrand::seed(MID_SEED);
+    let audio = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    fastrand::seed(MID_SEED);
+    let video = change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    negotiate_unique_mids(&mut l, &mut r, offer, pending);
+    assert_ne!(audio, video);
+}
+
+#[test]
+pub fn installed_audio_and_new_application_have_distinct_mids() {
+    let (mut l, mut r) = mid_pair();
+    let mut change = l.sdp_api();
+    fastrand::seed(MID_SEED);
+    change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    negotiate_unique_mids(&mut l, &mut r, offer, pending);
+    let mut change = l.sdp_api();
+    fastrand::seed(MID_SEED);
+    change.add_channel("control".into());
+    let (offer, pending) = change.apply().unwrap();
+    assert_eq!(
+        negotiate_unique_mids(&mut l, &mut r, offer, pending).len(),
+        2
+    );
+}
+
+#[test]
+pub fn installed_application_and_new_audio_have_distinct_mids() {
+    let (mut l, mut r) = mid_pair();
+    let mut change = l.sdp_api();
+    fastrand::seed(MID_SEED);
+    change.add_channel("control".into());
+    let (offer, pending) = change.apply().unwrap();
+    negotiate_unique_mids(&mut l, &mut r, offer, pending);
+    let mut change = l.sdp_api();
+    fastrand::seed(MID_SEED);
+    change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    assert_eq!(
+        negotiate_unique_mids(&mut l, &mut r, offer, pending).len(),
+        2
+    );
+}
+
+#[test]
+pub fn remote_audio_and_local_application_have_distinct_mids() {
+    let (mut l, mut r) = mid_pair();
+    let mut change = l.sdp_api();
+    fastrand::seed(MID_SEED);
+    change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    negotiate_unique_mids(&mut l, &mut r, offer, pending);
+
+    let mut change = r.sdp_api();
+    fastrand::seed(MID_SEED);
+    change.add_channel("control".into());
+    let (offer, pending) = change.apply().unwrap();
+    assert_eq!(
+        negotiate_unique_mids(&mut r, &mut l, offer, pending).len(),
+        2
+    );
+}
+
+#[test]
+pub fn remote_application_and_local_audio_have_distinct_mids() {
+    let (mut l, mut r) = mid_pair();
+    let mut change = l.sdp_api();
+    fastrand::seed(MID_SEED);
+    change.add_channel("control".into());
+    let (offer, pending) = change.apply().unwrap();
+    negotiate_unique_mids(&mut l, &mut r, offer, pending);
+
+    let mut change = r.sdp_api();
+    fastrand::seed(MID_SEED);
+    change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    assert_eq!(
+        negotiate_unique_mids(&mut r, &mut l, offer, pending).len(),
+        2
+    );
+}
+
+#[test]
+pub fn new_channel_reuses_application_mid() {
+    let (mut l, mut r) = mid_pair();
+    let mut change = l.sdp_api();
+    fastrand::seed(MID_SEED);
+    let first = change.add_channel("first".into());
+    let (offer, pending) = change.apply().unwrap();
+    let initial = negotiate_unique_mids(&mut l, &mut r, offer, pending);
+    let mut change = l.sdp_api();
+    fastrand::seed(MID_SEED);
+    let second = change.add_channel("second".into());
+    assert_ne!(first, second);
+    assert!(change.apply().is_none());
+    let mut change = l.sdp_api();
+    change.ice_restart(true);
+    let (offer, pending) = change.apply().unwrap();
+    assert_eq!(
+        negotiate_unique_mids(&mut l, &mut r, offer, pending),
+        initial
+    );
+}
+
+#[test]
+pub fn recreated_pending_changes_have_distinct_mids() {
+    let (mut l, mut r) = mid_pair();
+    let mut change = l.sdp_api();
+    let old_audio = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (old_offer, obsolete) = change.apply().unwrap();
+    let mut old_peer = Rtc::new(Instant::now());
+    let old_answer = old_peer.sdp_api().accept_offer(old_offer).unwrap();
+
+    // The application recreates both desired changes; 0.25 has no merge API.
+    let mut change = l.sdp_api();
+    let audio = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let video = change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    assert!(l.sdp_api().accept_answer(obsolete, old_answer).is_err());
+    let mids = negotiate_unique_mids(&mut l, &mut r, offer, pending);
+    assert_eq!(mids, [audio.to_string(), video.to_string()]);
+    assert_ne!(old_audio, audio);
+    assert!(l.media(audio).is_some());
+    assert!(l.media(video).is_some());
+}
+
+#[test]
+pub fn recreated_pending_change_preserves_media_after_glare() {
+    init_crypto_default();
+    let now = Instant::now();
+    fastrand::seed(42);
+    let mut l = Rtc::new(now);
+    fastrand::seed(43);
+    let mut r = Rtc::new(now);
+    let mut change = l.sdp_api();
+    let old_audio = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (old_offer, obsolete) = change.apply().unwrap();
+    // A separate answer lets us prove the old token was invalidated by glare.
+    let mut old_peer = Rtc::new(now);
+    let old_answer = old_peer.sdp_api().accept_offer(old_offer).unwrap();
+    let mut change = r.sdp_api();
+    let video = change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+    let (offer, remote_pending) = change.apply().unwrap();
+    let answer = l.sdp_api().accept_offer(offer).unwrap();
+    r.sdp_api().accept_answer(remote_pending, answer).unwrap();
+    assert!(l.sdp_api().accept_answer(obsolete, old_answer).is_err());
+
+    let mut change = l.sdp_api();
+    let audio = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (offer, pending) = change.apply().unwrap();
+    let mids = negotiate_unique_mids(&mut l, &mut r, offer, pending);
+    assert_eq!(mids, [video.to_string(), audio.to_string()]);
+    assert_ne!(old_audio, audio);
+    assert!(l.media(audio).is_some());
+    assert!(l.media(video).is_some());
+}
+
 fn with_params(
     span_l: Span,
     params_l: &[PayloadParams],
@@ -1726,4 +1959,71 @@ fn h264(pt: u8) -> PayloadParams {
             format: FormatParams::default(),
         },
     )
+}
+
+/// The answerer's global CodecConfig still supports both codecs, but narrowing
+/// an inbound offer must constrain each MID's actual negotiated writer list.
+#[test]
+fn retain_media_payload_types_controls_actual_per_mid_negotiation() {
+    init_log();
+    init_crypto_default();
+
+    let mut config = Rtc::builder().clear_codecs();
+    config
+        .codec_config()
+        .add_h264(96.into(), Some(97.into()), true, 0x640028);
+    config
+        .codec_config()
+        .add_h265(98.into(), Some(99.into()), 1, 0, 150);
+    config.codec_config().enable_opus(true, false);
+    let now = Instant::now();
+    let mut receiver = config.clone().build(now);
+    let mut sender = config.build(now);
+    let mut change = receiver.sdp_api();
+    let a = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let b = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    let audio = change.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+    let (mut offer, pending) = change.apply().unwrap();
+
+    assert_eq!(offer.media_lines[0].rtp_params().len(), 2);
+    assert_eq!(offer.media_lines[1].rtp_params().len(), 2);
+    let audio_offer = offer.media_lines[2].clone();
+    let second = offer.media_lines[1].clone();
+    offer
+        .retain_media_payload_types(a, &[98.into(), 99.into()])
+        .unwrap();
+    assert_eq!(offer.media_lines[1], second);
+    offer
+        .retain_media_payload_types(b, &[96.into(), 97.into()])
+        .unwrap();
+    assert_eq!(offer.media_lines[2], audio_offer);
+
+    let answer = sender.sdp_api().accept_offer(offer).unwrap();
+    for (mid, pt, rtx, codec) in [
+        (a, 98.into(), 99.into(), Codec::H265),
+        (b, 96.into(), 97.into(), Codec::H264),
+    ] {
+        let m = answer
+            .media_lines
+            .iter()
+            .find(|line| line.mid() == mid)
+            .unwrap();
+        assert_eq!(m.pts, vec![pt, rtx]);
+        let params = m.rtp_params();
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].pt(), pt);
+        assert_eq!(params[0].resend(), Some(rtx));
+        assert_eq!(params[0].spec().codec, codec);
+        let writer = sender.writer(mid).unwrap();
+        let mut writer_params = writer.payload_params();
+        assert_eq!(writer_params.next().unwrap().spec().codec, codec);
+        assert!(writer_params.next().is_none());
+    }
+    assert!(
+        answer
+            .media_lines
+            .iter()
+            .any(|line| line.mid() == audio && !line.disabled)
+    );
+    receiver.sdp_api().accept_answer(pending, answer).unwrap();
 }

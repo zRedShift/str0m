@@ -10,10 +10,12 @@ use str0m_proto::NonCryptographicRng;
 macro_rules! str_id {
     ($id:ident, $name:literal, $num:tt, $new_len:tt) => {
         impl $id {
+            const RANDOM_LEN: usize = $new_len;
+
             /// Creates a new random id.
             pub fn new() -> $id {
                 let mut arr = Id::<$num>::random().into_array();
-                for i in $new_len..$num {
+                for i in Self::RANDOM_LEN..$num {
                     arr[i] = b' ';
                 }
                 $id(arr)
@@ -145,6 +147,16 @@ macro_rules! num_id {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Mid([u8; 16]);
 str_id!(Mid, "Mid", 16, 3);
+
+impl Mid {
+    pub(crate) fn random_counter_start() -> u64 {
+        Id::<{ Self::RANDOM_LEN }>::random_counter_start()
+    }
+
+    pub(crate) fn next(counter: &mut u64) -> Self {
+        Self::from_array(Id::next(counter).into_array())
+    }
+}
 
 /// Identifier of a simulcast layer for an encoded stream.
 ///
@@ -449,5 +461,25 @@ mod tests {
         // Non-ASCII UTF-8 whitespace (U+00A0 NO-BREAK SPACE) falls back to `str::trim`.
         let nbsp = [0xC2, 0xA0, b'x', b'y', 0xC2, 0xA0, b' ', b' '];
         assert_eq!(&*Rid::from_array(nbsp), "xy");
+    }
+
+    #[test]
+    fn mid_counter_uses_native_width() {
+        let mut counter = u64::MAX;
+        let mid = Mid::next(&mut counter);
+        assert_eq!(&*mid, "lYGhA16ahyf");
+        assert_eq!(mid.0.len(), 16);
+        assert!(mid.0[mid.len()..].iter().all(|b| *b == b' '));
+        assert_eq!(counter, 0);
+    }
+
+    #[test]
+    fn mid_counter_start_fits_random_width() {
+        for _ in 0..32 {
+            let actual = Mid::random_counter_start();
+            assert!(actual < 62_u64.pow(Mid::RANDOM_LEN as u32));
+            let mut counter = actual;
+            assert!(Mid::next(&mut counter).len() <= Mid::RANDOM_LEN);
+        }
     }
 }
