@@ -797,6 +797,7 @@ impl IceAgent {
             .find(|(_, v)| {
                 v.foundation() == REMOTE_PEER_REFLEXIVE_TEMP_FOUNDATION
                     && v.kind() == CandidateKind::PeerReflexive
+                    && v.proto() == c.proto()
                     && v.addr() == c.addr()
             });
 
@@ -810,6 +811,27 @@ impl IceAgent {
                 Pii(&existing),
                 Pii(&c)
             );
+            // This UDP route was learned from a check. The peer can signal a
+            // higher priority host while our reply is still on the way. Preserve
+            // the exact route and its transactions before pruning redundant pairs.
+            let promote_host = !self.ice_lite
+                && existing.proto() == Protocol::Udp
+                && c.proto() == Protocol::Udp
+                && c.kind() == CandidateKind::Host;
+            if promote_host {
+                for pair in self
+                    .candidate_pairs
+                    .iter_mut()
+                    .filter(|p| p.remote_idx() == idx)
+                {
+                    let local = pair.local_candidate(&self.local_candidates);
+                    let prio =
+                        CandidatePair::calculate_prio(self.controlling, c.prio(), local.prio());
+                    if prio > pair.prio() {
+                        pair.promote_host(prio);
+                    }
+                }
+            }
             *existing = c;
             idx
         } else {
@@ -3250,6 +3272,302 @@ mod test {
         // is the only validation the pair will ever get, and it must be enough
         // for the remote address to count as viable.
         assert!(agent.has_viable_remote_candidate(ipv4_3()));
+    }
+
+    #[test]
+    fn peer_reflexive_reply_before_signaling() {
+        exchange_with_late_host(false, false);
+    }
+
+    #[test]
+    fn peer_reflexive_reply_after_signaling() {
+        exchange_with_late_host(true, false);
+    }
+
+    #[test]
+    fn peer_reflexive_reply_after_signaling_controlling() {
+        exchange_with_late_host(true, true);
+    }
+
+    fn exchange_with_late_host(signal_first: bool, controlling: bool) {
+        let (mut a, address_b, reply_b, at) = pending_udp_host(controlling);
+        // Same endpoints, same credentials, same response from the other agent.
+        // The only difference is when the host description reaches A.
+        if signal_first {
+            a.add_remote_candidate(address_b.clone());
+        }
+        assert!(
+            deliver(&mut a, at, &reply_b),
+            "in-flight answer was rejected"
+        );
+        if !signal_first {
+            a.add_remote_candidate(address_b);
+        }
+        assert_eq!(a.remote_candidates[0].kind(), CandidateKind::Host);
+        assert_eq!(a.pair_indexes(), [(0, 0)]);
+        assert_eq!(a.candidate_pairs[0].state(), CheckState::Succeeded);
+    }
+
+    #[test]
+    fn peer_reflexive_reply_keeps_priority_and_pair() {
+        for controlling in [true, false] {
+            let (mut a, host, reply, now) = pending_udp_host(controlling);
+            let pair = &a.candidate_pairs[0];
+            let id = pair.id();
+            let expected = CandidatePair::calculate_prio(
+                controlling,
+                host.prio(),
+                a.local_candidates[pair.local_idx()].prio(),
+            );
+            assert!(expected > pair.prio());
+            a.add_remote_candidate(host.clone());
+            assert_eq!(a.candidate_pairs[0].prio(), expected);
+            assert_eq!(a.candidate_pairs[0].id(), id);
+            assert_eq!(a.candidate_pairs[0].state(), CheckState::InProgress);
+            assert!(a.poll_transmit().is_none());
+            assert!(deliver(&mut a, now, &reply));
+            let wake = a.poll_timeout();
+            a.add_remote_candidate(host);
+            assert_eq!(a.candidate_pairs.len(), 1);
+            assert_eq!(a.candidate_pairs[0].id(), id);
+            assert_eq!(a.candidate_pairs[0].responses_received(), 1);
+            assert_eq!(a.poll_timeout(), wake);
+        }
+    }
+
+    #[test]
+    fn peer_reflexive_reply_keeps_prompt_retry_and_delayed_response() {
+        let (mut a, host, reply, now) = pending_udp_host(false);
+        let ta = a.timing_advance;
+        let previous = a.poll_timeout().unwrap();
+        a.add_remote_candidate(host);
+        let wake = a.poll_timeout().unwrap();
+        assert!(wake < previous && wake <= now + ta);
+        assert!(a.poll_transmit().is_none());
+        a.handle_timeout(wake);
+        let retry = a.poll_transmit().unwrap();
+        assert_eq!(retry.destination, ipv4_3());
+        let delayed = wake + Duration::from_millis(5);
+        assert!(deliver(&mut a, delayed, &reply));
+        assert_eq!(a.candidate_pairs[0].state(), CheckState::Succeeded);
+    }
+
+    #[test]
+    fn peer_reflexive_reply_preserves_selected_pair_and_sorts() {
+        let (mut a, host, reply, now) = pending_udp_host(false);
+        assert!(deliver(&mut a, now, &reply));
+        let id = a.candidate_pairs[0].id();
+        let username = format!(
+            "{}:{}",
+            a.local_credentials.ufrag,
+            a.remote_credentials.as_ref().unwrap().ufrag
+        );
+        let req =
+            StunMessage::binding_request(&username, TransId::new(), true, 0, host.prio(), true);
+        let bytes = serialize_stun_msg(req, &a.local_credentials.pass);
+        assert!(a.handle_packet(
+            now,
+            StunPacket {
+                message: StunMessage::parse(&bytes).unwrap(),
+                source: ipv4_3(),
+                destination: ipv4_1(),
+                proto: Protocol::Udp,
+            }
+        ));
+        // The controlled agent selects the nominated route at its next timeout.
+        let response = a.poll_transmit().unwrap();
+        assert_eq!(response.destination, ipv4_3());
+        let wake = a.poll_timeout().unwrap();
+        a.handle_timeout(wake);
+        assert_eq!(a.nominated_pair().unwrap().id(), id);
+        let competitor =
+            Candidate::from_sdp_string("candidate:2 1 udp 2000000000 192.0.2.92 4999 typ host")
+                .unwrap();
+        assert!(
+            a.remote_candidates[0].prio() < competitor.prio() && competitor.prio() < host.prio()
+        );
+        a.add_remote_candidate(competitor);
+        assert_eq!(a.candidate_pairs.len(), 2);
+        assert_ne!(a.candidate_pairs[0].id(), id);
+        a.add_remote_candidate(host);
+        assert_eq!(a.nominated_pair().unwrap().id(), id);
+        assert_eq!(a.candidate_pairs[0].id(), id);
+        assert_eq!(a.candidate_pairs[0].responses_received(), 1);
+        assert_eq!(a.candidate_pairs[0].state(), CheckState::Succeeded);
+    }
+
+    #[test]
+    fn peer_reflexive_reply_other_endpoint_and_restart() {
+        let (mut a, host, reply, now) = pending_udp_host(false);
+        let id = a.candidate_pairs[0].id();
+        let old_priority = a.candidate_pairs[0].prio();
+        a.add_remote_candidate(Candidate::host(ipv4_4(), "udp").unwrap());
+        assert_eq!(a.candidate_pairs.len(), 2);
+        let original = a.candidate_pairs.iter().find(|p| p.id() == id).unwrap();
+        assert_eq!(original.prio(), old_priority);
+        assert_eq!(
+            original.remote_candidate(&a.remote_candidates).kind(),
+            CandidateKind::PeerReflexive
+        );
+        a.add_remote_candidate(host);
+        a.ice_restart(IceCreds::new(), true);
+        assert!(a.candidate_pairs.is_empty());
+        assert!(!deliver(&mut a, now, &reply));
+        assert!(a.nominated_pair().is_none());
+    }
+
+    #[test]
+    fn peer_reflexive_reply_retry_intervals_follow_fresh_host() {
+        for controlling in [true, false] {
+            let (mut a, host, _, _) = pending_udp_host(controlling);
+            let t = a.last_now.unwrap();
+            let mut ordinary = new_test_agent();
+            ordinary.set_controlling(controlling);
+            ordinary.set_remote_credentials(a.remote_credentials.clone().unwrap());
+            ordinary
+                .add_local_candidate(Candidate::host(ipv4_1(), "udp").unwrap())
+                .unwrap();
+            ordinary.handle_timeout(t);
+            ordinary.add_remote_candidate(host.clone());
+            a.add_remote_candidate(host);
+            for _ in 0..6 {
+                let wake = a.poll_timeout().unwrap();
+                assert_eq!(wake, ordinary.poll_timeout().unwrap());
+                a.handle_timeout(wake);
+                ordinary.handle_timeout(wake);
+                assert_eq!(a.poll_transmit().unwrap().destination, ipv4_3());
+                assert_eq!(ordinary.poll_transmit().unwrap().destination, ipv4_3());
+            }
+        }
+    }
+    #[test]
+    fn peer_reflexive_reply_uses_the_answered_check_clock() {
+        let (mut a, host, reply, now) = pending_udp_host(false);
+        let sent = a.last_now.unwrap();
+        a.add_remote_candidate(host);
+        assert!(deliver(&mut a, now, &reply));
+        let next = a.candidate_pairs[0].next_binding_attempt(now, &a.timing_config);
+        assert_eq!(next, sent + a.timing_config.stun_resend_delay(1));
+    }
+
+    #[test]
+    fn peer_reflexive_reply_tcp_candidate_is_not_the_udp_endpoint() {
+        for controlling in [false, true] {
+            let (mut a, host, reply, now) = pending_udp_host(controlling);
+            let tcp = Candidate::builder()
+                .tcp()
+                .host(host.addr())
+                .tcptype(TcpType::Passive)
+                .build()
+                .unwrap();
+            a.add_remote_candidate(tcp);
+            assert_eq!(a.remote_candidates.len(), 2);
+            assert_eq!(a.remote_candidates[0].proto(), Protocol::Udp);
+            assert_eq!(a.remote_candidates[0].kind(), CandidateKind::PeerReflexive);
+            assert_eq!(a.candidate_pairs.len(), 1);
+            a.add_remote_candidate(host);
+            assert!(deliver(&mut a, now, &reply));
+            assert_eq!(a.remote_candidates[0].kind(), CandidateKind::Host);
+            assert_eq!(a.candidate_pairs[0].state(), CheckState::Succeeded);
+        }
+    }
+
+    #[test]
+    fn peer_reflexive_reply_role_change_keeps_the_matching_return_path() {
+        for old_role in [false, true] {
+            let (mut a, host, reply, now) = pending_udp_host(old_role);
+            let id = a.candidate_pairs[0].id();
+            a.switch_role(!old_role);
+            a.add_remote_candidate(host.clone());
+            assert!(deliver(&mut a, now, &reply));
+            let pair = &a.candidate_pairs[0];
+            assert_eq!(pair.id(), id);
+            assert_eq!(pair.state(), CheckState::Succeeded);
+            assert_eq!(
+                pair.prio(),
+                CandidatePair::calculate_prio(
+                    !old_role,
+                    host.prio(),
+                    a.local_candidates[pair.local_idx()].prio(),
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn peer_reflexive_reply_expires_with_the_bounded_retry_history() {
+        for controlling in [false, true] {
+            let (mut a, host, reply, _) = pending_udp_host(controlling);
+            let start = a.last_now.unwrap();
+            let old_id = StunMessage::parse(&reply.contents).unwrap().trans_id();
+            a.add_remote_candidate(host.clone());
+            let retries = a.timing_config.max_retransmits();
+            assert_eq!(retries, 9);
+            let mut sent = start;
+            for count in 0..retries {
+                assert!(a.candidate_pairs[0].binding_attempt(old_id).is_some());
+                let wake = a.poll_timeout().unwrap();
+                assert!(wake >= sent);
+                a.handle_timeout(wake);
+                assert_eq!(a.poll_transmit().unwrap().destination, host.addr());
+                assert!(a.poll_transmit().is_none());
+                sent = wake;
+                if count == 1 {
+                    let next = a.poll_timeout().unwrap();
+                    a.add_remote_candidate(host.clone());
+                    assert_eq!(a.poll_timeout().unwrap(), next);
+                }
+            }
+            assert!(a.candidate_pairs[0].binding_attempt(old_id).is_none());
+            assert!(!deliver(&mut a, sent + Duration::from_millis(1), &reply));
+            // A recent inbound check keeps a pair alive for 15 s independently
+            // of the outgoing requests. Verify failure after both windows expire.
+            let expired = sent + a.timing_config.stun_last_resend_delay() + Duration::from_secs(16);
+            a.handle_timeout(expired);
+            assert!(a.candidate_pairs.is_empty());
+            assert!(a.poll_transmit().is_none());
+        }
+    }
+
+    fn pending_udp_host(controlling: bool) -> (IceAgent, Candidate, Transmit, Instant) {
+        let mut a = new_test_agent();
+        let mut b = new_test_agent();
+        a.set_controlling(controlling);
+        b.set_controlling(!controlling);
+        a.set_remote_credentials(b.local_credentials().clone());
+        b.set_remote_credentials(a.local_credentials().clone());
+        let address_a = Candidate::host(ipv4_1(), "udp").unwrap();
+        let address_b = Candidate::host(ipv4_3(), "udp").unwrap();
+        let address_a = a.add_local_candidate(address_a).unwrap().clone();
+        let address_b = b.add_local_candidate(address_b).unwrap().clone();
+
+        let t = Instant::now();
+        b.add_remote_candidate(address_a);
+        b.handle_timeout(t);
+        let check_b = b.poll_transmit().unwrap();
+        assert!(deliver(&mut a, t + Duration::from_millis(5), &check_b));
+        let reply_a = a.poll_transmit().unwrap();
+        assert_eq!(a.remote_candidates[0].kind(), CandidateKind::PeerReflexive);
+        a.handle_timeout(t + Duration::from_millis(5));
+        let check_a = a.poll_transmit().unwrap();
+        assert!(deliver(&mut b, t + Duration::from_millis(10), &reply_a));
+        assert!(deliver(&mut b, t + Duration::from_millis(10), &check_a));
+        let reply_b = b.poll_transmit().unwrap();
+        let at = t + Duration::from_millis(15);
+
+        (a, address_b, reply_b, at)
+    }
+
+    fn deliver(agent: &mut IceAgent, now: Instant, packet: &Transmit) -> bool {
+        agent.handle_packet(
+            now,
+            StunPacket {
+                message: StunMessage::parse(&packet.contents).unwrap(),
+                source: packet.source,
+                destination: packet.destination,
+                proto: packet.proto,
+            },
+        )
     }
 
     #[test]

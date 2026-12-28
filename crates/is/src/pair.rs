@@ -40,6 +40,9 @@ pub struct CandidatePair {
     /// unless the user configures a very large retransmission counter.
     binding_attempts: VecDeque<BindingAttempt>,
 
+    /// Tail of binding_attempts belonging to the current retry schedule.
+    retry_count: usize,
+
     /// The next time we are to do a binding attempt, cached, since we
     /// potentially recalculate this many times per second otherwise.
     cached_next_attempt_time: Option<Instant>,
@@ -164,6 +167,7 @@ impl CandidatePair {
             remote_kind,
             prio,
             binding_attempts: VecDeque::with_capacity(DEFAULT_MAX_RETRANSMITS * 2),
+            retry_count: 0,
             id,
             valid_idx: Default::default(),
             state: Default::default(),
@@ -220,6 +224,16 @@ impl CandidatePair {
 
     pub fn set_prio(&mut self, prio: u64) {
         self.prio = prio;
+    }
+
+    pub(crate) fn promote_host(&mut self, prio: u64) {
+        self.prio = prio;
+        // Keep matching replies to the same endpoint, but start the normal
+        // advertised-host retry schedule if our check is still outstanding.
+        if self.state == CheckState::InProgress {
+            self.retry_count = 0;
+            self.cached_next_attempt_time = None;
+        }
     }
 
     pub fn state(&self) -> CheckState {
@@ -324,6 +338,7 @@ impl CandidatePair {
         while self.binding_attempts.len() > timing_config.max_retransmits() {
             self.binding_attempts.pop_front();
         }
+        self.retry_count = (self.retry_count + 1).min(self.binding_attempts.len());
 
         if self.state == CheckState::Waiting {
             trace!(
@@ -366,6 +381,9 @@ impl CandidatePair {
             .expect("Binding request attempt");
 
         attempt.respone_recv = Some(now);
+        // A check started before host promotion can finish before the first
+        // retry. Count that response so the next check waits for the normal RTO.
+        self.retry_count = self.retry_count.max(1);
 
         self.responses_received += 1;
         self.total_round_trip_time += now - attempt.request_sent;
@@ -416,6 +434,9 @@ impl CandidatePair {
     ///
     /// `None` means there has been no attempts.
     fn last_attempt_time(&self) -> Option<Instant> {
+        if self.retry_count == 0 {
+            return None;
+        }
         self.binding_attempts.back().map(|b| b.request_sent)
     }
 
@@ -450,6 +471,7 @@ impl CandidatePair {
         self.binding_attempts
             .iter()
             .rev()
+            .take(self.retry_count)
             .take_while(|b| b.respone_recv.is_none())
             .enumerate()
             .last()
@@ -474,7 +496,7 @@ impl CandidatePair {
                 .filter(|(_, since)| now - *since > timing_config.max_rto() / 2)
                 .map(|(count, _)| count);
 
-            let send_count = unanswered_count.unwrap_or(self.binding_attempts.len());
+            let send_count = unanswered_count.unwrap_or(self.retry_count);
 
             last + timing_config.stun_resend_delay(send_count)
         } else {
@@ -508,7 +530,7 @@ impl CandidatePair {
             }
         }
 
-        let attempts = self.binding_attempts.len();
+        let attempts = self.retry_count;
         let unanswered = self.unanswered().map(|b| b.0).unwrap_or(0);
 
         if attempts < timing_config.max_retransmits()
